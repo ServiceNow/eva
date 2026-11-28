@@ -166,7 +166,7 @@ def _looks_like_code(token: str) -> bool:
 def _replace_spoken_symbols(text: str, symbols: dict[str, str], code_only: dict[str, str]) -> str:
     """Replace spoken punctuation words between word tokens with the written symbol.
 
-    "A B C trait d'union 1 2 3" -> "A B C-1 2 3", so it then normalizes like the
+    "A B C trait d'union 1 2 3" -> "ABC-123", so it then normalizes like the
     STT form "ABC-123". Words in ``code_only`` are also ordinary words, so they
     are replaced only when a neighbouring token looks like part of a code.
     """
@@ -219,6 +219,14 @@ def collapse_single_letters(text: str) -> str:
     return re.sub(r"\b(?:[a-zA-Z] ){2,}[a-zA-Z]\b", lambda m: "".join(m.group(0).split()).upper(), text)
 
 
+def collapse_single_digits(text: str) -> str:
+    """Collapse sequences of 2 or more single digits separated by spaces. Such as 1 2 3 -> 123.
+
+    Matches how spelled-out digits concatenate ("one two three" -> "123").
+    """
+    return re.sub(r"(?<![\d.,])\b(?:\d )+\d\b(?![.,]\d)", lambda m: m.group(0).replace(" ", ""), text)
+
+
 def remove_space_between_numbers_and_suffix(text: str) -> str:
     """Remove space between numbers and suffixes like 'th', 'nd', 'st'."""
     return re.sub(r"(?<=\d)\s+(?=(?:st|nd|rd|th)\b)", "", text)
@@ -237,7 +245,8 @@ def normalize_text(text: str, language: str = "en") -> str:
     Pipeline:
         1. Convert unicode sequences to characters
         2. Normalize apostrophes to standard single quote
-        3. Collapse single letters (e.g., "a b c" -> "ABC")
+        3. Collapse single letters (e.g., "a b c" -> "ABC") and single digits
+           ("1 2 3" -> "123")
         4. Concatenate hyphen-joined groups containing digits ("919-696-3901"
            -> "9196963901", "WZH-89B" -> "WZH89B") so the digit form matches
            Whisper's spelled-out concatenation. ISO dates are split instead.
@@ -255,6 +264,7 @@ def normalize_text(text: str, language: str = "en") -> str:
         text = convert_unicode_to_characters(text)
         text = normalize_apostrophes(text)
         text = collapse_single_letters(text)
+        text = collapse_single_digits(text)
         text = _RE_SPELLED_DASH.sub(" ", text)
         if config is not None:
             text = _replace_spoken_symbols(text, config.spoken_symbols, config.spoken_symbols_code_only)

@@ -1,0 +1,36 @@
+{
+  "_comment": "Tables for the code_switch_phonetic matcher (code_switch.py): each Devanagari word is reduced to an English-style consonant key and compared with the keys of the Latin word. See README.md, code_switch_phonetic.",
+  "script": "Devanagari",
+  "consonant_keys": {
+    "क": "k", "ख": "k", "ग": "g", "घ": "g", "ङ": "n",
+    "च": "C", "छ": "C", "ज": "j", "झ": "j", "ञ": "n",
+    "ट": "t", "ठ": "t", "ड": "d", "ढ": "d", "ण": "n",
+    "त": "t", "थ": "t", "द": "d", "ध": "d", "न": "n",
+    "प": "p", "फ": "f", "ब": "b", "भ": "b", "म": "m",
+    "र": "r", "ल": "l", "व": "w", "श": "S", "ष": "S", "स": "s", "ह": "h"
+  },
+  "sign_keys": {"ः": "h"},
+  "nasal_signs": "ंँ",
+  "labials": "पबभम",
+  "vowels": "अआइईउऊएऐओऔऑािीुूेैोौॉॅृ",
+  "inherent_vowel": true,
+  "virama": "्",
+  "nukta": "़",
+  "first_vowel": {
+    "ा": "ao", "आ": "ao", "ि": "iey", "ी": "iey", "इ": "iey", "ई": "iey",
+    "ु": "uo", "ू": "uo", "उ": "uo", "ऊ": "uo", "े": "eai", "ए": "eai",
+    "ै": "ae", "ऐ": "ae", "ो": "o", "ओ": "o", "ौ": "oa", "औ": "oa", "ॉ": "oa", "ऑ": "oa"
+  },
+  "first_vowel_any": "अ",
+  "first_vowel_glides": [{"vowels": "आा", "before": "इय", "adds": "iy"}],
+  "stoplist": [
+    ["कल", "call"],
+    ["बस", "bus"],
+    ["कमरा", "camera"],
+    ["कमरे", "camera"],
+    ["मिलना", "million"],
+    ["मिलने", "million"],
+    ["ज़रूरत", "jarrett"],
+    ["जरूरत", "jarrett"]
+  ]
+}

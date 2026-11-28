@@ -1,10 +1,8 @@
 """Hindi WER normalization: nukta and chandrabindu spellings, compounds, Latin-script loanwords."""
 
-import json
-
 import pytest
 
-from eva.utils.wer_normalization.engine import CONFIGS_DIR, LanguageConfig
+from eva.utils.wer_normalization.engine import CONFIGS_DIR, LanguageConfig, load_loanwords
 from eva.utils.wer_normalization.wer_utils import normalize_text
 
 
@@ -91,8 +89,7 @@ def test_plain_devanagari_unchanged():
 
 def test_loanword_keys_are_lowercase_ascii():
     cfg = LanguageConfig.load("hi")
-    with open(CONFIGS_DIR / cfg.spelling_map_path) as f:
-        lexicon = json.load(f)
+    lexicon = load_loanwords(CONFIGS_DIR / cfg.loanwords_path)
     assert lexicon, "loanword lexicon must not be empty"
     for k in lexicon:
         assert k == k.lower() and k.isascii(), k

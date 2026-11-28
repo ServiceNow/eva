@@ -9,14 +9,12 @@ scaffold (markup removal, ignore patterns, whitespace collapsing) while
 overriding the number-conversion and script-specific steps.
 """
 
-import json
 import re
 import unicodedata
-from pathlib import Path
 
 from jaconv import jaconv
 
-from eva.utils.wer_normalization.engine import BaseTextNormalizer
+from eva.utils.wer_normalization.engine import CONFIGS_DIR, BaseTextNormalizer, load_loanwords
 
 # ---------------------------------------------------------------------------
 # Shared positional number parser (Japanese, Chinese, Sino-Korean all use it)
@@ -146,16 +144,18 @@ class _LoanwordMapper:
     """
 
     def __init__(self, language: str, native_chars: str, native_after: str):
-        path = Path(__file__).parent / "configs" / f"{language}_loanwords.json"
-        with path.open(encoding="utf-8") as f:
-            loanwords: dict[str, str] = json.load(f)["loanwords"]
+        loanwords = load_loanwords(CONFIGS_DIR / f"{language}_loanwords.json")
         standard: dict[str, str] = {}  # compact Latin name -> first native spelling listed
-        for native, latin in loanwords.items():
-            standard.setdefault(_compact_name(latin), native)
+        for latin, spellings in loanwords.items():
+            standard.setdefault(_compact_name(latin), spellings[0])
         self._standard = standard
-        self._native = {native: standard[_compact_name(latin)] for native, latin in loanwords.items()}
-        natives = "|".join(sorted(map(re.escape, loanwords), key=len, reverse=True))
-        self._native_re = re.compile(rf"(?<![{native_chars}])(?:{natives})(?={native_after})")
+        self._native = {
+            native: standard[_compact_name(latin)] for latin, spellings in loanwords.items() for native in spellings
+        }
+        natives = "|".join(sorted(map(re.escape, self._native), key=len, reverse=True))
+        # No native_chars (Chinese has no word boundaries): match anywhere, longest first.
+        before = rf"(?<![{native_chars}])" if native_chars else ""
+        self._native_re = re.compile(rf"{before}(?:{natives})(?={native_after})")
         latin = "|".join(r"[-\s]?".join(map(re.escape, n)) for n in sorted(standard, key=len, reverse=True))
         self._latin_re = re.compile(rf"(?<![A-Za-z0-9])(?:{latin})(?![A-Za-z0-9])", re.IGNORECASE)
 
@@ -250,6 +250,11 @@ def _is_kata(c: str) -> bool:
     return bool(c) and bool(_JA_KATA_RE.match(c))
 
 
+def map_ja_code_runs(s: str) -> str:
+    """Map spelled codes (letter names, digit readings) to Latin letters and digits: ブイピーエヌ -> vpn."""
+    return _JA_CODE_RUN_RE.sub(_map_ja_code_run, s)
+
+
 def _map_ja_code_run(m: re.Match) -> str:
     """Map letter names and digit readings inside a spelled-code run.
 
@@ -331,7 +336,7 @@ class JapaneseTextNormalizer(BaseTextNormalizer):
         s = _JA_ORTHO_RE.sub(lambda m: _JA_ORTHO_VARIANTS[m.group()], s)
         s = _JP_NUM_RE.sub(lambda m: _parse_positional_number(m.group(), _JP_DIGIT, _JP_SMALL, _JP_LARGE), s)
         s = _JA_LOANWORDS(s)
-        s = _JA_CODE_RUN_RE.sub(_map_ja_code_run, s)
+        s = map_ja_code_runs(s)
         s = _JA_ZERO_RE.sub("0", s)
         s = _JP_PUNCT_RE.sub(" ", s)
         s = s.lower()
@@ -363,6 +368,9 @@ _ZH_NUM_RE = re.compile(rf"[{re.escape(_ZH_NUM_CHARS)}]+")
 _ZH_PUNCT_RE = re.compile(r"[。，、；：？！…—～「」『』【】《》〈〉·]")
 # No \b — Chinese text has no word-boundary separators
 _ZH_FILLERS = re.compile(r"那个|那個|就是|然后|然後|嗯|啊|哦|呢|哈|唉")
+# Product, system and place names, mapped to one standard hanzi spelling
+# (Microsoft, 微软 -> 微软), when ``zh_loanwords.json`` exists.
+_ZH_LOANWORDS = _LoanwordMapper("zh", "", "") if (CONFIGS_DIR / "zh_loanwords.json").exists() else None
 
 
 class ChineseTextNormalizer(BaseTextNormalizer):
@@ -371,10 +379,12 @@ class ChineseTextNormalizer(BaseTextNormalizer):
     Pipeline:
     1. Remove markup and filler words
     2. NFKC unicode normalization (full-width ASCII/digits → half-width)
-    3. Convert kanji/hanzi numerals → Arabic digits
-    4. Strip Chinese punctuation
-    5. Lower-case any remaining ASCII
-    6. Collapse whitespace
+    3. Map names, in Latin or hanzi, to one standard hanzi spelling
+       (see ``zh_loanwords.json``, if present)
+    4. Convert kanji/hanzi numerals → Arabic digits
+    5. Strip Chinese punctuation
+    6. Lower-case any remaining ASCII
+    7. Collapse whitespace
     """
 
     def __init__(self, ignore_patterns: str = ""):
@@ -384,6 +394,8 @@ class ChineseTextNormalizer(BaseTextNormalizer):
         s = self._remove_markup(s)
         s = self._apply_ignore_patterns(s, self._ignore_patterns)
         s = unicodedata.normalize("NFKC", s)
+        if _ZH_LOANWORDS is not None:
+            s = _ZH_LOANWORDS(s)
         s = _ZH_NUM_RE.sub(lambda m: _parse_positional_number(m.group(), _ZH_DIGIT, _ZH_SMALL, _ZH_LARGE), s)
         s = _ZH_PUNCT_RE.sub(" ", s)
         s = s.lower()

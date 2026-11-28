@@ -1,78 +1,245 @@
 {
-  "adobe": "एडोबी",
-  "app": "ऐप",
-  "apple": "एप्पल",
-  "bag": "बैग",
-  "book": "बुक",
-  "business": "बिज़नेस",
-  "call": "कॉल",
-  "charlotte": "शार्लट",
-  "check": "चेक",
-  "chicago": "शिकागो",
-  "code": "कोड",
-  "coverys": "कवरीज़",
-  "credential": "क्रेडेंशियल",
-  "credentialing": "क्रेडेंशियलिंग",
-  "credentials": "क्रेडेंशियल्स",
-  "date": "डेट",
-  "dea": "डीईए",
-  "delay": "डिले",
-  "dell": "डेल",
-  "email": "ईमेल",
-  "february": "फ़रवरी",
-  "fee": "फ़ीस",
-  "fees": "फ़ीस",
-  "follow": "फॉलो",
-  "gate": "गेट",
-  "hello": "हेलो",
-  "hr": "एचआर",
-  "id": "आईडी",
-  "illinois": "इलिनॉय",
-  "insurance": "इंश्योरेंस",
-  "issue": "इश्यू",
-  "it": "आईटी",
-  "january": "जनवरी",
-  "jira": "जीरा",
-  "jose": "होज़े",
-  "july": "जुलाई",
-  "june": "जून",
-  "leave": "लीव",
-  "log": "लॉग",
-  "lot": "लॉट",
-  "mac": "मैक",
-  "magmutual": "मैगम्यूचुअल",
-  "mail": "मेल",
-  "may": "मई",
-  "miami": "मियामी",
-  "name": "नेम",
-  "office": "ऑफ़िस",
-  "ohio": "ओहायो",
-  "ok": "ओके",
-  "okay": "ओके",
-  "only": "ओनली",
-  "open": "ओपन",
-  "otp": "ओटीपी",
-  "pass": "पास",
-  "phone": "फ़ोन",
-  "pin": "पिन",
-  "proassurance": "प्रोएश्योरेंस",
-  "pto": "पीटीओ",
-  "raleigh": "रैले",
-  "read": "रीड",
-  "room": "रूम",
-  "scheduling": "शेड्यूलिंग",
-  "seat": "सीट",
-  "september": "सितंबर",
-  "sir": "सर",
-  "skyway": "स्काईवे",
-  "sorry": "सॉरी",
-  "team": "टीम",
-  "time": "टाइम",
-  "up": "अप",
-  "user": "यूज़र",
-  "visa": "वीज़ा",
-  "wifi": "वाईफ़ाई",
-  "windows": "विंडोज़",
-  "zoom": "ज़ूम",
-  "zurich": "ज़्यूरिख"
+  "_comment": "Scenario words a Hindi speaker says in English, each Latin spelling mapped to its Devanagari spellings (standard first). The normalizer maps the Latin word and every listed spelling to the first one. Only loanwords the phonetic matcher (code_switch.py) cannot handle are kept: words with fewer than three consonants, Hindi forms that differ, and words whose first vowel is spelled unusually. native_words: listed spellings that are also ordinary Hindi words (पास \"near\") or loans that count as plain Hindi (month names); they are tagged Hindi, not English.",
+  "native_words": [
+    "पास",
+    "सर",
+    "मेल",
+    "जीरा",
+    "जनवरी",
+    "फ़रवरी",
+    "मई",
+    "जून",
+    "जुलाई",
+    "सितंबर"
+  ],
+  "loanwords": {
+    "adobe": [
+      "एडोबी"
+    ],
+    "app": [
+      "ऐप"
+    ],
+    "apple": [
+      "एप्पल"
+    ],
+    "bag": [
+      "बैग"
+    ],
+    "book": [
+      "बुक"
+    ],
+    "business": [
+      "बिज़नेस"
+    ],
+    "call": [
+      "कॉल"
+    ],
+    "charlotte": [
+      "शार्लट"
+    ],
+    "check": [
+      "चेक"
+    ],
+    "chicago": [
+      "शिकागो"
+    ],
+    "code": [
+      "कोड"
+    ],
+    "coverys": [
+      "कवरीज़"
+    ],
+    "credential": [
+      "क्रेडेंशियल"
+    ],
+    "credentialing": [
+      "क्रेडेंशियलिंग"
+    ],
+    "credentials": [
+      "क्रेडेंशियल्स"
+    ],
+    "date": [
+      "डेट"
+    ],
+    "dea": [
+      "डीईए"
+    ],
+    "delay": [
+      "डिले"
+    ],
+    "dell": [
+      "डेल"
+    ],
+    "email": [
+      "ईमेल"
+    ],
+    "february": [
+      "फ़रवरी"
+    ],
+    "fee": [
+      "फ़ीस"
+    ],
+    "fees": [
+      "फ़ीस"
+    ],
+    "follow": [
+      "फॉलो"
+    ],
+    "gate": [
+      "गेट"
+    ],
+    "hello": [
+      "हेलो"
+    ],
+    "hr": [
+      "एचआर"
+    ],
+    "id": [
+      "आईडी"
+    ],
+    "illinois": [
+      "इलिनॉय"
+    ],
+    "insurance": [
+      "इंश्योरेंस"
+    ],
+    "issue": [
+      "इश्यू"
+    ],
+    "it": [
+      "आईटी"
+    ],
+    "january": [
+      "जनवरी"
+    ],
+    "jira": [
+      "जीरा"
+    ],
+    "jose": [
+      "होज़े"
+    ],
+    "july": [
+      "जुलाई"
+    ],
+    "june": [
+      "जून"
+    ],
+    "leave": [
+      "लीव"
+    ],
+    "log": [
+      "लॉग"
+    ],
+    "lot": [
+      "लॉट"
+    ],
+    "mac": [
+      "मैक"
+    ],
+    "magmutual": [
+      "मैगम्यूचुअल"
+    ],
+    "mail": [
+      "मेल"
+    ],
+    "may": [
+      "मई"
+    ],
+    "miami": [
+      "मियामी"
+    ],
+    "name": [
+      "नेम"
+    ],
+    "office": [
+      "ऑफ़िस"
+    ],
+    "ohio": [
+      "ओहायो"
+    ],
+    "ok": [
+      "ओके"
+    ],
+    "okay": [
+      "ओके"
+    ],
+    "only": [
+      "ओनली"
+    ],
+    "open": [
+      "ओपन"
+    ],
+    "otp": [
+      "ओटीपी"
+    ],
+    "pass": [
+      "पास"
+    ],
+    "phone": [
+      "फ़ोन"
+    ],
+    "pin": [
+      "पिन"
+    ],
+    "proassurance": [
+      "प्रोएश्योरेंस"
+    ],
+    "pto": [
+      "पीटीओ"
+    ],
+    "raleigh": [
+      "रैले"
+    ],
+    "read": [
+      "रीड"
+    ],
+    "room": [
+      "रूम"
+    ],
+    "scheduling": [
+      "शेड्यूलिंग"
+    ],
+    "seat": [
+      "सीट"
+    ],
+    "september": [
+      "सितंबर"
+    ],
+    "sir": [
+      "सर"
+    ],
+    "skyway": [
+      "स्काईवे"
+    ],
+    "sorry": [
+      "सॉरी"
+    ],
+    "team": [
+      "टीम"
+    ],
+    "time": [
+      "टाइम"
+    ],
+    "up": [
+      "अप"
+    ],
+    "user": [
+      "यूज़र"
+    ],
+    "visa": [
+      "वीज़ा"
+    ],
+    "wifi": [
+      "वाईफ़ाई"
+    ],
+    "windows": [
+      "विंडोज़"
+    ],
+    "zoom": [
+      "ज़ूम"
+    ],
+    "zurich": [
+      "ज़्यूरिख"
+    ]
+  }
 }

@@ -264,6 +264,34 @@ regional spelling normalization. Used for languages with significant orthographi
 divergence between dialects (e.g. `en_spelling.json` for British→American).
 `null` for most languages.
 
+### `loanwords_path` `str | null`
+
+Filename of a `<lang>_loanwords.json` for languages not written in Latin script
+(`hi_loanwords.json`). Independent of `spelling_map_path`; both can be set, and
+loanwords are applied after spelling variants. Every loanword file, including
+`ja_loanwords.json` and `ko_loanwords.json` (loaded by `cjk.py`, which has no
+`<lang>.json`), has the same shape:
+
+```json
+{"_comment": "...", "native_words": ["सर"], "loanwords": {"slack": ["スラック"], "windows": ["ウィンドウズ", "ウインドウズ"]}}
+```
+
+Each Latin term maps to its native spellings, standard first. The Latin term (a
+word or a phrase: `north carolina`) and every listed spelling are normalized to
+the first one. `native_words` (optional) lists spellings that are also ordinary
+native words (hi `सर` "head", ko `써` "use"): a variant listed there is not
+rewritten, and code switching tags it as the primary language. `zh_loanwords.json`
+is used by `cjk.py` once it exists.
+
+Generate or extend the file with `add_culture_data.py --include-loanwords`.
+Existing entries and `native_words` are kept, so hand corrections survive a rerun.
+The script finds terms in each domain's user goals, scenario database values and
+capitalized names in the call text, plus everyday English the language mixes
+into calls. It gets spellings, has them checked in a second pass, and fills in
+`native_words`. In review, check names that only appear in real call
+transcripts (not in `data/`), STT spelling variants seen in runs, and
+`native_words`.
+
 ### `preserve_combining_marks` `bool`
 
 `true` for scripts where Unicode combining marks are phonemically essential:
@@ -318,10 +346,15 @@ A region is only rescued when the reference is itself English (Latin script,
 or changed by the English rules), so reference `7` vs STT `seven` stays an
 error. Empty for every other language, which keeps their scores unchanged.
 
+The language's own script is the non-Latin part of its `letter_class`, so code
+switching needs a language not written in Latin script. Lexicon spellings listed
+in the loanwords file's `native_words` are tagged as the primary language. Set it
+with `add_culture_data.py --code-switch-language en`.
+
 ### `code_switch_phonetic` `bool`
 
-`true` for `hi` only. When `true`, a word written in Devanagari on one side and
-in Latin on the other is also rescued when both sound the same, in either
+`true` for `hi` only. When `true`, a word written in the language's script on one
+side and in Latin on the other is also rescued when both sound the same, in either
 direction. The word may be English (`नेटवर्क` / `network`) or Hindi written in
 Latin script (`सकता` / `sakta`); both count as correct, and the rescued word
 keeps its own language tag. Both words are reduced to a consonant key, and the keys must be
@@ -342,10 +375,36 @@ Hindi words paired with their English look-alike (`कमरा`/`camera`,
 Known limits: words with fewer than three consonants are not compared
 (`मुझे`/`mujhe`), and some English look-alikes still pass (`बताना`/`button`).
 
+The Latin side of the matcher is shared. The native-script side lives in
+`<lang>_phonetic.json` (`hi_phonetic.json`), which `code_switch_phonetic` requires:
+
+| Field | Meaning |
+|---|---|
+| `script` | Unicode script name of a native word (`\p{Devanagari}`) |
+| `consonant_keys` | letter → key letters (`b C d f g h j k l m n p r s S t w`; `S` = sh, `C` = ch) |
+| `sign_keys` | non-letter signs pronounced as a consonant (visarga `ः` → `h`) |
+| `nasal_signs`, `labials` | nasal signs keyed `m` before a labial, else `n` |
+| `vowels` | vowel letters and signs; each separates two consonants |
+| `inherent_vowel`, `virama`, `nukta` | abugida rules: a consonant without a vowel sign, virama or nukta carries a vowel |
+| `first_vowel`, `first_vowel_any`, `first_vowel_glides` | English letters each first vowel may be spelled with (`आइ` adds `i`, as in `flight`) |
+| `stoplist` | `[native, english]` pairs never matched |
+
+`add_culture_data.py --code-switch-phonetic` generates the file: the LLM writes
+the tables and 40 test loanwords, failed pairs are fed back for up to two retries,
+and the best attempt is kept. The stoplist comes from the words of the
+translated starting utterances. The LLM proposes English look-alikes, and a pair is kept
+only if it is not the word's romanization, the English word is confirmed as a
+dictionary word, and the matcher would accept it. Generated from scratch for
+`hi`, the tables pass every positive phonetic test. The stoplist misses
+`कमरा`/`camera` and `मिलना`/`million`, which don't appear in the utterances. So when
+adding a language, review the stoplist against real transcripts and spot-check a
+sample of rescues.
+
 `hi_loanwords.json` keeps only the loanwords the matcher can't handle: words
 with fewer than three consonants (`code`/`कोड`, `time`/`टाइम`), Hindi forms
 that differ (`january`/`जनवरी`, `september`/`सितंबर`) and words whose first
-vowel is spelled unusually (`business`/`बिज़नेस`).
+vowel is spelled unusually (`business`/`बिज़नेस`). `add_culture_data.py` applies
+the same rule: it drops generated entries the matcher already accepts.
 
 ---
 

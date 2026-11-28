@@ -17,9 +17,11 @@ Performs all one-time setup needed to run the benchmark in a new language:
      ``LANGUAGE_DISPLAY_NAMES`` (which drives the language directive at runtime).
 
   3. **WER normalizer** — generates ``wer_normalization/configs/<lang>.json``
-     via LLM (number vocabulary, filler words, abbreviations, etc.) and
-     optionally a spelling-variation map. New configs are auto-discovered at
-     runtime without any further code changes.
+     via LLM (number vocabulary, filler words, abbreviations, char folds,
+     hyphenated-compound joining, spoken symbols, etc.) and
+     optionally a spelling-variation map, a loanword lexicon
+     (``<lang>_loanwords.json``) and code-switch languages. New configs are
+     auto-discovered at runtime without any further code changes.
 
   4. **Environment / display** — patches ``.env.example`` with the new
      ``EVA_<LANG>_USER_*`` stubs and registers the display name in
@@ -49,7 +51,19 @@ Key arguments:
                         ``color``). Useful for languages with significant dialect
                         orthography divergence. English ships one by default; most
                         other languages don't need it.
-  --llm-model           Override the LLM used for generation (default: gpt-5.5).
+  --include-loanwords   Also generate or extend ``{lang}_loanwords.json``, mapping English
+                        terms said in the scenario calls to their native-script
+                        spellings (``slack`` → ``スラック``). Existing
+                        entries are kept, so review corrections survive a rerun. Meant
+                        for languages not written in Latin script.
+  --code-switch-language
+                        Language speakers mix in (repeatable, e.g. ``en`` for Hindi);
+                        sets ``code_switch_languages`` in the WER config.
+  --code-switch-phonetic
+                        Also generate ``{lang}_phonetic.json`` (the native script's side of
+                        the phonetic matcher, plus a stoplist of native words with English
+                        look-alikes) and set ``code_switch_phonetic``.
+  --llm-model          Override the LLM used for generation (default: gpt-5.5).
   --record-id           Mutate only a single record — useful for spot-checking a diff.
   --dry-run             Print what would be written without touching any files.
 
@@ -78,6 +92,7 @@ import unicodedata
 from pathlib import Path
 from typing import Any
 
+import regex
 import yaml
 from dotenv import load_dotenv
 from pydantic import ValidationError
@@ -87,9 +102,18 @@ from eva.utils.json_utils import extract_and_load_json
 from eva.utils.llm_client import LLMClient
 from eva.utils.logging import get_logger, setup_logging
 from eva.utils.router import init
-from eva.utils.wer_normalization.engine import LanguageConfig
+from eva.utils.wer_normalization.cjk import map_ja_code_runs
+from eva.utils.wer_normalization.code_switch import (
+    MIN_KEY_CONSONANTS,
+    PhoneticRules,
+    latin_keys,
+    native_key,
+    phonetic_match,
+    phonetic_rules,
+)
+from eva.utils.wer_normalization.engine import LanguageConfig, load_loanwords, make_char_folder
 from eva.utils.wer_normalization.locale_defaults import locale_defaults
-from eva.utils.wer_normalization.wer_utils import normalize_text
+from eva.utils.wer_normalization.wer_utils import _normalize_hyphen_groups, normalize_text
 from eva.utils.wer_normalization.whisper_normalizer.basic import (
     remove_symbols_and_diacritics,
     remove_symbols_keep_marks,
@@ -726,6 +750,10 @@ async def amain(args: argparse.Namespace) -> int:
         args.dry_run,
         args.include_spelling_variation,
         args.overwrite_all,
+        args.include_loanwords,
+        domains,
+        args.code_switch_languages,
+        args.code_switch_phonetic,
     )
     return 0
 
@@ -1026,6 +1054,295 @@ def _build_text_rules(rules: dict, preserve_marks: bool) -> tuple[str, dict[str,
     return ignore_pattern, replacers
 
 
+_CHAR_FOLDS_PROMPT = """For {language_name} (BCP-47: {language}), list single-character
+orthographic folds for an STT word-error-rate normalizer. A fold rewrites one
+character so that two spellings of the SAME word, both seen in real modern
+transcripts, compare equal.
+
+Pipeline context (already handled, do NOT add folds for it):
+  - text is lowercased and NFC-normalized before folds apply;
+  - {strip_note}
+
+Go through the letters and marks of everyday modern {language_name} writing
+and check exactly these three cases:
+  (a) Native digraph spelling: the language's OWN orthography officially
+      sanctions writing a letter as a letter sequence when it is unavailable,
+      and native writers really do so in ordinary text and in surnames (both
+      spellings of the same name are common). Not merely an ad-hoc ASCII
+      workaround or an English-style romanization. If writers lacking the
+      letter usually just drop its accent (write the bare base letter), the
+      strip step already covers it: no fold. Fold the letter to the sequence.
+  (b) Optional mark: a diacritic/sign that writers or STT engines routinely
+      omit without changing which word is meant. Fold the mark to "" and each
+      precomposed character carrying it to its base character.
+  (c) Interchangeable marks: two signs that writers commonly swap in the
+      same word for the same sound. Fold the more elaborate sign to the
+      simpler, more frequently typed one.
+Do NOT include: accents that the strip step above already removes, folds that
+merge two letters that distinguish words or sounds, archaic/Vedic/rare characters,
+letters of other languages, abbreviations, uppercase keys. When none of (a),
+(b), (c) applies, return an empty object (this is the common case).
+
+Rules: each key is exactly ONE character (a lowercase letter or a combining
+mark); each value is 0-2 characters and differs from the key.
+
+Return JSON: {{"candidates": [{{"case": "a|b|c", "reason": "<short>",
+"example": "<word spelled both ways>"}}], "char_folds": {{"<char>": "<replacement>"}}}}.
+No commentary."""
+
+_LETTER_NAMES_PROMPT = """In {language_name} (BCP-47: {language}) speech, people spell
+out codes letter by letter (e.g. a booking code "ZG7K"). For each of the 26
+Latin letters A-Z, list how an STT engine writing {language_name} transcribes the
+spoken letter name, in the script it would use. Give every common spelling
+(most common first). Example for Japanese: "B": ["ビー"], "V": ["ブイ", "ヴィー"].
+
+Return JSON: {{"letters": {{"A": ["..."], ..., "Z": ["..."]}}}}. No commentary."""
+
+_CHAR_FOLDS_STRIP_NOTE = {
+    True: ("combining marks are KEPT (this script relies on them), so a mark only disappears if you fold it."),
+    False: (
+        "afterwards all diacritics are stripped (é->e, ä->a, ñ->n, å->a) and "
+        "ß->ss, æ->ae, ø->o. So a fold that just removes an accent is redundant, "
+        "but a letter that is ALSO conventionally written as a digraph (case a) "
+        "still needs its fold: its stripped form (one letter) would never match "
+        "the digraph spelling."
+    ),
+}
+
+
+def _validate_char_folds(raw: dict, preserve_marks: bool) -> dict[str, str]:
+    """Keep well-formed folds that change something the strip step would not."""
+    strip_fn = remove_symbols_keep_marks if preserve_marks else remove_symbols_and_diacritics
+    folds: dict[str, str] = {}
+    for k, v in (raw or {}).items():
+        if not isinstance(k, str) or not isinstance(v, str):
+            continue
+        v = unicodedata.normalize("NFC", v.lower())
+        if len(unicodedata.normalize("NFC", k)) == 1:  # composition exclusions (क़) stay as-is
+            k = unicodedata.normalize("NFC", k)
+        if len(k) != 1 or len(v) > 2 or k == v or k != k.lower():
+            continue
+        if not all(unicodedata.category(c)[0] in "LM" for c in k + v):
+            continue
+        # Plain accent removal is already done by the strip step for these languages.
+        if not preserve_marks and strip_fn(k, keep="") == strip_fn(v, keep=""):
+            continue
+        folds[k] = v
+    return folds
+
+
+def _letter_name_fold_words(letters: dict, folds: dict[str, str]) -> dict[str, str]:
+    """Rewrite letter-name spellings that the folds merge with another letter's name.
+
+    For each spelling ``s`` of letter X whose folded form equals a folded
+    spelling of a different letter Y, map ``s`` to another spelling of X whose
+    folded form is unique; spellings with no unique alternative are left alone.
+    """
+    fold = make_char_folder(folds)
+    names: dict[str, list[str]] = {}
+    for letter, spellings in (letters or {}).items():
+        if not isinstance(spellings, list):
+            continue
+        clean = [unicodedata.normalize("NFC", str(x).strip().lower()) for x in spellings]
+        names[str(letter).upper()] = [x for x in clean if x and " " not in x]
+    owners: dict[str, set[str]] = {}
+    for letter, spellings in names.items():
+        for sp in spellings:
+            owners.setdefault(fold(sp), set()).add(letter)
+    out: dict[str, str] = {}
+    for letter, spellings in names.items():
+        for sp in spellings:
+            if fold(sp) == sp or owners[fold(sp)] == {letter}:
+                continue  # the folds don't touch it, or it collides with nothing
+            alt = next((x for x in spellings if x != sp and owners[fold(x)] == {letter}), None)
+            if alt:
+                out[sp] = alt
+    return out
+
+
+async def _generate_char_folds(
+    language: str, language_name: str, preserve_marks: bool, llm: LLMClient
+) -> tuple[dict[str, str], dict[str, str]]:
+    """LLM-generate ``char_folds`` and the ``char_fold_words`` that keep letter names distinct."""
+    prompt = _CHAR_FOLDS_PROMPT.format(
+        language=language, language_name=language_name, strip_note=_CHAR_FOLDS_STRIP_NOTE[preserve_marks]
+    )
+    text, _ = await llm.generate_text([{"role": "user", "content": prompt}], response_format={"type": "json_object"})
+    folds = _validate_char_folds((extract_and_load_json(text) or {}).get("char_folds"), preserve_marks)
+    if not folds:
+        return {}, {}
+    prompt = _LETTER_NAMES_PROMPT.format(language=language, language_name=language_name)
+    text, _ = await llm.generate_text([{"role": "user", "content": prompt}], response_format={"type": "json_object"})
+    words = _letter_name_fold_words((extract_and_load_json(text) or {}).get("letters"), folds)
+    return folds, words
+
+
+_JOIN_HYPHENATED_COMPOUNDS_PROMPT = """Decide one boolean setting of a WER normalizer for
+{language_name} (BCP-47: {language}).
+
+Before an STT transcript is compared with its reference, every letter-only
+hyphenated word "X-Y" is rewritten one of two ways:
+  false (default): the hyphen becomes a space, "X-Y" -> "X Y". It then
+                   matches the OPEN spelling and not the closed one.
+  true:            the hyphen is deleted, "X-Y" -> "XY". It then matches the
+                   CLOSED spelling and not the open one.
+(Exact reduplications, digit groups and acronyms are handled separately and
+do not matter here.)
+
+So the question is: in {language_name}, when a word that one writer
+hyphenates is written by another writer (or an STT engine) WITHOUT the
+hyphen, is it usually closed up as one word ("XY"), or split with a space
+("X Y")? Choose true only if closing up is clearly the usual alternative
+across the hyphenated vocabulary that appears in everyday speech transcripts
+(compounds, prefixed words, loanwords and their native-script
+transliterations such as "e-mail"). If the usual alternative is the open
+spelling, or the two are mixed, or most hyphenated words are fixed forms
+whose closed spelling is never written, choose false. A handful of
+tech words that vary is not enough in a Latin-script language with settled
+spellings. But in a non-Latin script where loanwords and technical/business
+terms are transliterated (customer-service speech is full of them) and are
+hyphenated inconsistently at their morpheme or syllable boundaries, count
+those words heavily: STT engines emit them closed up. Paired expressions
+("mother-father") are a separate class; weigh both and say which is more
+frequent in customer-service calls.
+
+Return JSON:
+{{
+  "reasoning": "2-4 sentences: which alternative dominates in {language_name} and why",
+  "examples": [
+    {{"hyphenated": "...", "closed": "...", "usual_alternative": "closed|open|none"}}
+  ],
+  "join_hyphenated_compounds": true
+}}
+Give 3 examples of common hyphenated words in {language_name}, native script,
+with the closed-up form and which unhyphenated form writers actually use.
+Then the boolean."""
+
+
+async def _generate_join_hyphenated_compounds(language: str, language_name: str, llm: LLMClient) -> bool:
+    """Ask the LLM whether hyphenated words are usually closed up (true) or opened (false) when unhyphenated."""
+    prompt = _JOIN_HYPHENATED_COMPOUNDS_PROMPT.format(language_name=language_name, language=language)
+    text, _ = await llm.generate_text([{"role": "user", "content": prompt}], response_format={"type": "json_object"})
+    data = extract_and_load_json(text)
+    value = data.get("join_hyphenated_compounds") is True
+    examples = data.get("examples") or []
+    joined = sum(
+        _normalize_hyphen_groups(str(ex.get("hyphenated", "")), True).lower() == str(ex.get("closed", "")).lower()
+        for ex in examples
+    )
+    logger.info(
+        f"join_hyphenated_compounds={value} ({joined}/{len(examples)} example pairs join to the closed form): "
+        f"{data.get('reasoning', '')}"
+    )
+    return value
+
+
+_SPOKEN_SYMBOLS_PROMPT = """When people dictate an ID, username, email or URL aloud in {language_name}
+(BCP-47: {language}), they say the punctuation as words: "A B C <hyphen> 1 2 3",
+"john <underscore> doe <at> mail <dot> com", "folder <slash> file".
+
+For each symbol below, list the phrasings {language_name} speakers commonly say
+for it when spelling such a string (typically 1-4 per symbol), written as a
+{language_name} speech-to-text transcript would write them: usual script,
+lowercase. Include the standard name, a common casual name, frequent spelling
+variants (with/without accents, umlaut transliterations), and English loanwords
+{language_name} speakers really use for that symbol (e.g. "underscore"), in each
+script they are commonly written in. Skip rare, technical or invented terms.
+
+Symbols: "-" (hyphen in a code, not the math minus), "_" (underscore),
+"/" (slash), "@" (at sign). Never list "." or other symbols.
+
+Per phrase give two flags:
+- "everyday": true if the exact phrase also has another meaning that is common
+  in ordinary conversation, so it would appear between two normal words in
+  everyday sentences (words that also mean bar, line, stroke, stripe, dash of
+  text, minus, oblique...). false if it names the symbol almost exclusively, or
+  its other meaning is a rare literal one (e.g. an object or animal nickname).
+- "function_word": true if the phrase is, or is a transliteration of, a
+  preposition or other function word (like English "at", "in", "on").
+
+Return JSON only:
+{{"phrases": [{{"phrase": "...", "symbol": "-", "everyday": false, "function_word": false}}, ...]}}"""
+
+_SPOKEN_SYMBOLS_VERIFY_PROMPT = """Check this list of {language_name} (BCP-47: {language}) spoken names for
+punctuation symbols, used when someone dictates an ID or email aloud
+("A B C <hyphen> 1 2 3"). For each entry return:
+- "symbol": the symbol {language_name} speakers actually mean by it, one of
+  "-", "_", "/", "@" (correct it if the entry is wrong), or null if it names
+  another symbol (".", space, minus sign) or is rare, technical or not really said.
+- "everyday": true if the exact phrase also has another meaning common in
+  ordinary conversation (bar, line, stroke, stripe, minus...), so it appears
+  between normal words in everyday sentences. false if it names the symbol
+  almost exclusively or its other meaning is rare (an animal/object nickname).
+- "function_word": true if it is, or transliterates, a preposition or function
+  word (like English "at").
+
+Entries:
+{entries}
+
+Return JSON only:
+{{"phrases": [{{"phrase": "...", "symbol": "-", "everyday": false, "function_word": false}}, ...]}}"""
+
+_SPOKEN_SYMBOL_SET = ("-", "_", "/", "@")
+# English words that are ordinary English vocabulary: code_only in every language.
+_ENGLISH_EVERYDAY_SYMBOL_WORDS = {"slash", "stroke", "minus", "underline", "bar"}
+
+
+def _clean_spoken_phrase(phrase) -> str:
+    phrase = unicodedata.normalize("NFC", str(phrase or "")).strip().strip('"“”«»').lower()
+    return re.sub(r"\s+", " ", re.sub(r"[’‘]", "'", phrase))
+
+
+def _route_spoken_symbols(entries: list[dict]) -> tuple[dict[str, str], dict[str, str]]:
+    """Whitelist symbols, drop 'dash' and function-word @ phrases, split by the everyday flag."""
+    symbols: dict[str, str] = {}
+    code_only: dict[str, str] = {}
+    for e in entries:
+        phrase, symbol = _clean_spoken_phrase(e.get("phrase")), e.get("symbol")
+        if not phrase or symbol not in _SPOKEN_SYMBOL_SET or re.search(r"[_/@.\"()\d]|^-|-$", phrase):
+            continue
+        if phrase == "dash" or "minus" in phrase:  # dash: _RE_SPELLED_DASH; minus: arithmetic
+            continue
+        if symbol == "@" and (e.get("function_word") or phrase == "at"):
+            continue  # the code-neighbour rule cannot disambiguate "john at gmail"
+        if phrase in symbols or phrase in code_only:
+            continue
+        everyday = e.get("everyday") or phrase in _ENGLISH_EVERYDAY_SYMBOL_WORDS
+        (code_only if everyday else symbols)[phrase] = symbol
+    # English borrowings said across languages (README): underscore is unambiguous, slash is an English word.
+    if "underscore" not in code_only:
+        symbols.setdefault("underscore", "_")
+    if "slash" not in symbols:
+        code_only.setdefault("slash", "/")
+    return symbols, code_only
+
+
+async def _generate_spoken_symbols(
+    language: str, language_name: str, llm: LLMClient
+) -> tuple[dict[str, str], dict[str, str]]:
+    """Generate (spoken_symbols, spoken_symbols_code_only): propose, verify, then route deterministically."""
+    prompt = _SPOKEN_SYMBOLS_PROMPT.format(language_name=language_name, language=language)
+    text, _ = await llm.generate_text([{"role": "user", "content": prompt}], response_format={"type": "json_object"})
+    proposed = [e for e in (extract_and_load_json(text) or {}).get("phrases", []) if isinstance(e, dict)]
+    if not proposed:
+        return {}, {}
+    entries = "\n".join(
+        json.dumps({"phrase": e.get("phrase"), "symbol": e.get("symbol")}, ensure_ascii=False) for e in proposed
+    )
+    verify = _SPOKEN_SYMBOLS_VERIFY_PROMPT.format(language_name=language_name, language=language, entries=entries)
+    text, _ = await llm.generate_text([{"role": "user", "content": verify}], response_format={"type": "json_object"})
+    verified = [e for e in (extract_and_load_json(text) or {}).get("phrases", []) if isinstance(e, dict)]
+    if not verified:
+        return _route_spoken_symbols(proposed)
+    # The verifier decides the symbol; a risk flag from either call wins (fail safe).
+    first = {_clean_spoken_phrase(e.get("phrase")): e for e in proposed}
+    for e in verified:
+        p = first.get(_clean_spoken_phrase(e.get("phrase")), {})
+        for flag in ("everyday", "function_word"):
+            e[flag] = bool(e.get(flag) or p.get(flag))
+    return _route_spoken_symbols(verified)
+
+
 def _build_full_config(language: str, llm_data: dict) -> dict:
     """Build a complete LanguageConfig-shaped dict from LLM output + defaults.
 
@@ -1091,6 +1408,7 @@ def _build_full_config(language: str, llm_data: dict) -> dict:
         "strip_space_before_apostrophe": False,
         "ordinal_suffix_pattern": "",
         "spelling_map_path": None,
+        "loanwords_path": None,
     }
     cfg.update(locale_defaults(language))
     return cfg
@@ -1162,6 +1480,27 @@ async def _generate_wer_config(
         )
 
     try:
+        (folds, fold_words), join_compounds, (symbols, symbols_code_only) = await asyncio.gather(
+            _generate_char_folds(language, language_name, bool(cfg.get("preserve_combining_marks")), llm),
+            _generate_join_hyphenated_compounds(language, language_name, llm),
+            _generate_spoken_symbols(language, language_name, llm),
+        )
+        cfg["char_folds"] = folds
+        cfg["char_fold_words"] = fold_words
+        cfg["join_hyphenated_compounds"] = join_compounds
+        cfg["spoken_symbols"] = symbols
+        cfg["spoken_symbols_code_only"] = symbols_code_only
+        logger.info(
+            f"Orthography rules for {language}: char_folds={folds}, char_fold_words={fold_words}, "
+            f"spoken_symbols={symbols}, spoken_symbols_code_only={symbols_code_only}"
+        )
+    except Exception as exc:
+        logger.warning(
+            f"Orthography-rules generation for {language} failed ({exc}); config will have no char_folds, "
+            f"join_hyphenated_compounds or spoken_symbols."
+        )
+
+    try:
         validated = LanguageConfig.model_validate(cfg)
     except ValidationError as exc:
         raise ValueError(f"Generated WER config for {language!r} failed schema validation:\n{exc}") from exc
@@ -1197,8 +1536,17 @@ async def _generate_wer_config(
         retry_data = extract_and_load_json(retry_text)
 
         retry_cfg = _build_full_config(language, retry_data)
-        retry_cfg["ignore_patterns"] = cfg.get("ignore_patterns")
-        retry_cfg["replacers"] = cfg.get("replacers", {})
+        for key in (
+            "ignore_patterns",
+            "replacers",
+            "char_folds",
+            "char_fold_words",
+            "join_hyphenated_compounds",
+            "spoken_symbols",
+            "spoken_symbols_code_only",
+        ):
+            if key in cfg:
+                retry_cfg[key] = cfg[key]
         try:
             LanguageConfig.model_validate(retry_cfg)
         except ValidationError as exc:
@@ -1293,6 +1641,635 @@ with fewer than ~10 meaningful pairs), return an empty object: {{}}"""
     logger.info(f"Wrote spelling map ({len(data)} entries) to {out}")
 
 
+_LOANWORD_TERMS_PROMPT = """You are building a loanword lexicon for speech-to-text evaluation in {language_name} (BCP-47: {language}).
+
+In simulated {domain} customer-service phone calls, a {language_name}-speaking caller talks to
+an agent. Below are the callers' goals, the values stored in the scenario database the agent
+reads from, and capitalized names found in the call scripts (these include noise: words in
+other languages and sentence-initial words). List the English terms that would be said out
+loud in these calls and that a {language_name} speaker would keep as an English word or name
+instead of translating.
+
+Include:
+- Product, software, device, company, brand, airline and insurer names, and named plans,
+  groups or access levels (slack, dell latitude, adobe creative cloud, main cabin).
+- Places: cities, US states, countries, and the city behind each airport code (LAX -> los angeles;
+  airport codes themselves are not spoken).
+- Everyday English words a {language_name} speaker would commonly say in English in calls like
+  these (email, password, laptop, booking, okay, sorry, call).
+
+Leave out person names, numbers, codes and IDs (ENG-A, GRP-VPNALL), and English words that are
+only in the list because the text is in another language. Write each term lowercase, as it is
+written in English, without hyphens or punctuation (wifi, on call); a multi-word name is one
+term (north carolina).
+
+Put acronyms that are said letter by letter (vpn, hr, dea) in "acronyms", not "terms".
+
+Other languages' lexicons include terms like these; include the ones that apply here too:
+{hints}
+
+Return ONLY JSON: {{"terms": ["slack", "los angeles", "email", ...], "acronyms": ["vpn", ...]}}
+
+=== CALLER GOALS ===
+{goals}
+
+=== DATABASE VALUES ===
+{db_values}
+
+=== CAPITALIZED NAMES IN THE CALL SCRIPTS ===
+{proper_nouns}"""
+
+_LOANWORD_EVERYDAY_PROMPT = """You are building a loanword lexicon for speech-to-text evaluation in {language_name} (BCP-47: {language}).
+
+In {domain} customer-service phone calls, {language_name} speakers say many everyday English
+words in English (as loanwords or mixed into their speech) rather than translating them. List
+the ones a {language_name} caller or agent would commonly say in such calls: words about the
+call itself (hello, sorry, okay, sir, phone, call, name), the account and its codes (email,
+password, code, pin, user, login), dates and times (time, date, month names), and the domain's
+own vocabulary ({domain_examples}).
+
+List only words {language_name} speakers really do say in English in such calls; for languages that
+mix in less English, the list is shorter. Up to {max_terms} words, lowercase, without hyphens.
+
+Return ONLY JSON: {{"terms": ["hello", "email", ...]}}"""
+
+_DOMAIN_EXAMPLES = {
+    "airline": "flight, seat, gate, booking, fee, bag, delay, visa",
+    "itsm": "laptop, monitor, ticket, access, team, office, issue",
+    "medical_hr": "shift, leave, insurance, credentials, license, doctor",
+}
+
+_LOANWORD_SPELLINGS_PROMPT = """You are building a loanword lexicon for speech-to-text evaluation in {language_name} (BCP-47: {language}).
+
+A {language_name} speaker on a customer-service phone call may say the English terms below. A
+speech transcript of the call may write such a term in Latin script or in {language_name} script.
+
+For each term a {language_name} speaker would commonly say as the English word (a loanword, a
+name, or English mixed into {language_name} speech), list how it is written in {language_name}
+script: the standard spelling first, then other spellings that native writers and STT systems
+commonly produce. Variants worth listing, where {language_name} has them:
+- the official or dictionary transliteration and the popular one, when they differ;
+- with and without a long-vowel mark, nukta or similar optional mark;
+- alternative letters for the same English sound (e.g. v/b, ti/chi, z/j);
+- a multi-word name written joined and with spaces.
+Write it as a transcript would:
+one word if {language_name} writes the name as one word.
+
+Classify each term by what its usual {language_name}-script form is ("kind"):
+- "transliteration": a rendering of how the English word sounds.
+- "borrowing": an adapted form that comes from the English word (often a month name or US state).
+- "established_name": the established {language_name} name of a company, product or place, even
+  if it does not sound like the English (a place's usual local name, a brand's official local name).
+- "translation": a native word or calque that means the same (words for "user", "password",
+  "wireless network", a month name built from native numerals).
+- "unused": native writers do not write it in {language_name} script (they keep it in Latin
+  script), or the only renderings are ones native writers do not actually use.
+
+Give spellings only for the first three kinds. Do not include misspellings or Latin-script
+spellings.
+
+Return ONLY JSON: {{"loanwords": {{"<term>": {{"kind": "<kind>", "spellings": ["<standard spelling>", "<variant>", ...]}}, ...}}}}
+
+=== TERMS ===
+{terms}"""
+
+_LOANWORD_VERIFY_PROMPT = """You are a native {language_name} (BCP-47: {language}) speaker reviewing a loanword lexicon for
+speech-to-text evaluation. Each line is an English term and the {language_name}-script spellings proposed for it.
+
+Mark a spelling true only if a native {language_name} transcriber writing down a customer-service
+phone call would really write the spoken English term that way: a standard or common
+transliteration, or the established local name of the company, product or place. Mark it false
+if it is a translation or calque of the term, a mistranslation, a rendering nobody uses, or the
+name of something else. When in doubt, mark false.
+
+Return ONLY JSON: {{"<term>": {{"<spelling>": true, "<spelling>": false, ...}}, ...}}
+
+=== ENTRIES ===
+{entries}"""
+
+_LOANWORD_NATIVE_WORDS_PROMPT = """Below are English terms and how they are written in {language_name} (BCP-47: {language}) script.
+
+We tag every word of a {language_name} transcript as {language_name} or English. Each spelling
+below is tagged English unless you list it. List a spelling only when it is one of:
+1. A homograph: the same spelling is also a common native {language_name} word with a different
+   meaning, so in a transcript it is usually that native word.
+2. A native or long-established {language_name} word rather than an English one: the term's
+   {language_name} form does not come from the English word, or monolingual speakers use it as
+   their own everyday word (often true of month names).
+
+Do NOT list a spelling just because the loanword is common or well known (app, email, okay, a
+brand name are still English), or because it is a translation. Most spellings are neither; an
+empty list is a fine answer.
+
+For each spelling you list, give its native meaning in English (for a homograph, the other
+word's meaning; for a native or established word, what it means).
+
+Return ONLY JSON: {{"native_words": [{{"spelling": "<spelling>", "native_meaning": "<meaning>"}}, ...]}}
+
+=== TERMS ===
+{spellings}"""
+
+# Kinds of native-script form kept from the spelling prompt; translations and unused forms are dropped.
+_LOANWORD_KINDS = {"transliteration", "borrowing", "established_name"}
+LOANWORD_SPELLING_BATCH = 30  # Max terms per loanword-spelling LLM call; batches run concurrently.
+LOANWORD_EVERYDAY_MAX = 80  # Max everyday words asked for per domain.
+LOANWORD_NATIVE_WORDS_RUNS = 2  # native_words keeps the words all runs agree on.
+# Normalizers that already read spelled letter names as Latin letters (ja ブイピーエヌ -> vpn).
+# An entry for such an acronym would get in the way, so it is dropped.
+_SPELLED_LETTERS = {"ja": map_ja_code_runs}
+
+
+def _scenario_vocabulary(domain: str) -> list[str]:
+    """Short text values in ``data/<domain>_scenarios/`` (statuses, products, airports), without names or IDs."""
+    skip_key = re.compile(r"name|email|phone|(^|_)id$|code|number|date|time|notes?$|description", re.IGNORECASE)
+    values: dict[str, None] = {}
+
+    def walk(node: Any, key: str = "") -> None:
+        if isinstance(node, dict):
+            for k, v in node.items():
+                walk(v, k)
+        elif isinstance(node, list):
+            for v in node:
+                walk(v, key)
+        elif isinstance(node, str) and not skip_key.search(key):
+            if len(node.split()) <= 4 and re.search(r"[A-Za-z]{3}", node) and not re.search(r"[@\d_]", node):
+                values[node] = None
+
+    for path in sorted((DATA_DIR / f"{domain}_scenarios").glob("*.json")):
+        walk(json.loads(path.read_text(encoding="utf-8")))
+    return list(values)
+
+
+def _proper_nouns(domain: str) -> list[str]:
+    """Capitalized phrases in the domain's English text (Massachusetts, Dell Latitude, Wi-Fi).
+
+    A phrase is dropped when each of its words is also written lowercase somewhere, or is a
+    person's name from a ``*name*`` field. Text in other languages is skipped.
+    """
+    texts: list[str] = []
+    person_names: set[str] = set()
+
+    def walk(node: Any, key: str = "") -> None:
+        if key == "culture_overrides" or re.fullmatch(r"(?!en_)\w+_starting_utterance", key):
+            return
+        if isinstance(node, dict):
+            for k, v in node.items():
+                walk(v, k)
+        elif isinstance(node, list):
+            for v in node:
+                walk(v, key)
+        elif isinstance(node, str):
+            texts.append(node)
+            if "name" in key.lower() and len(node.split()) <= 3:
+                person_names.update(node.split())
+
+    for path in [DATA_DIR / f"{domain}_dataset.json", *sorted((DATA_DIR / f"{domain}_scenarios").glob("*.json"))]:
+        walk(json.loads(path.read_text(encoding="utf-8")))
+    lowercase = {w for t in texts for w in re.findall(r"\b[a-z]{2,}\b", t)}
+    word = r"[A-Z][a-zA-Z]*[a-z][a-zA-Z]*"
+    phrases = {m.group() for t in texts for m in re.finditer(rf"\b{word}(?:[ -]{word})*\b", t)}
+    return sorted(
+        p for p in phrases if not all(w.lower() in lowercase or w in person_names for w in re.split(r"[ -]", p))
+    )
+
+
+async def _collect_loanword_terms(
+    language: str, language_name: str, domains: list[str], configs_dir: Path, llm: LLMClient
+) -> list[str]:
+    """English terms that may be said in the calls, found by the LLM in each domain's goals and scenario data."""
+    hints = sorted(
+        {
+            t
+            for p in configs_dir.glob("*_loanwords.json")
+            if p.name != f"{language}_loanwords.json"
+            for t in load_loanwords(p)
+        }
+    )
+
+    async def one_domain(domain: str) -> list[str]:
+        records = json.loads((DATA_DIR / f"{domain}_dataset.json").read_text(encoding="utf-8"))
+        prompt = _LOANWORD_TERMS_PROMPT.format(
+            language_name=language_name,
+            language=language,
+            domain=domain.replace("_", " "),
+            hints=", ".join(hints) or "(none yet)",
+            goals="\n".join(f"- {r['user_goal']['high_level_user_goal']}" for r in records),
+            db_values=", ".join(_scenario_vocabulary(domain)),
+            proper_nouns=", ".join(_proper_nouns(domain)),
+        )
+        text, _ = await llm.generate_text(
+            [{"role": "user", "content": prompt}], response_format={"type": "json_object"}
+        )
+        data = extract_and_load_json(text)
+        found = [t.strip().lower() for f in ("terms", "acronyms") for t in data.get(f) or [] if isinstance(t, str)]
+        logger.info(f"Found {len(found)} loanword candidates for {domain}")
+        return [t for t in found if t]
+
+    async def everyday(domain: str) -> list[str]:
+        prompt = _LOANWORD_EVERYDAY_PROMPT.format(
+            language_name=language_name,
+            language=language,
+            domain=domain.replace("_", " "),
+            domain_examples=_DOMAIN_EXAMPLES.get(domain, "the words for what callers ask about"),
+            max_terms=LOANWORD_EVERYDAY_MAX,
+        )
+        text, _ = await llm.generate_text(
+            [{"role": "user", "content": prompt}], response_format={"type": "json_object"}
+        )
+        found = [t.strip().lower() for t in extract_and_load_json(text).get("terms") or [] if isinstance(t, str)]
+        logger.info(f"Found {len(found)} everyday loanword candidates for {domain}")
+        return [t for t in found if t]
+
+    found = await asyncio.gather(*(one_domain(d) for d in domains), *(everyday(d) for d in domains))
+    return sorted({t for terms in found for t in terms})
+
+
+async def _generate_loanword_spellings(
+    terms: list[str], language: str, language_name: str, llm: LLMClient
+) -> dict[str, list[str]]:
+    """``{term: [native spellings, standard first]}`` for the terms said as loanwords."""
+
+    async def one_batch(batch: list[str]) -> dict[str, list[str]]:
+        prompt = _LOANWORD_SPELLINGS_PROMPT.format(
+            language_name=language_name, language=language, terms="\n".join(batch)
+        )
+        text, _ = await llm.generate_text(
+            [{"role": "user", "content": prompt}], response_format={"type": "json_object"}
+        )
+        spellings: dict[str, list[str]] = {}
+        for latin, entry in (extract_and_load_json(text).get("loanwords") or {}).items():
+            latin = latin.strip().lower()
+            if latin not in batch or not isinstance(entry, dict) or entry.get("kind") not in _LOANWORD_KINDS:
+                continue
+            natives = entry.get("spellings")
+            if not isinstance(natives, list):
+                continue
+            # Native spellings only: a Latin letter means the LLM echoed the English term.
+            natives = [n.strip() for n in natives if isinstance(n, str) and n.strip()]
+            natives = list(dict.fromkeys(n for n in natives if not re.search(r"[A-Za-z]", n)))
+            if natives:
+                spellings[latin] = natives
+        return spellings
+
+    batches = [terms[i : i + LOANWORD_SPELLING_BATCH] for i in range(0, len(terms), LOANWORD_SPELLING_BATCH)]
+    results = await asyncio.gather(*(one_batch(b) for b in batches))
+    return {k: v for r in results for k, v in r.items()}
+
+
+async def _verify_loanword_spellings(
+    loanwords: dict[str, list[str]], language: str, language_name: str, llm: LLMClient
+) -> dict[str, list[str]]:
+    """Keep only the spellings a second review accepts (drops translations and invented renderings)."""
+
+    async def one_batch(batch: list[str]) -> dict[str, list[str]]:
+        prompt = _LOANWORD_VERIFY_PROMPT.format(
+            language_name=language_name,
+            language=language,
+            entries="\n".join(f"{t}: {', '.join(loanwords[t])}" for t in batch),
+        )
+        text, _ = await llm.generate_text(
+            [{"role": "user", "content": prompt}], response_format={"type": "json_object"}
+        )
+        verdicts = extract_and_load_json(text)
+        kept: dict[str, list[str]] = {}
+        for term in batch:
+            ok = verdicts.get(term) if isinstance(verdicts.get(term), dict) else {}
+            natives = [n for n in loanwords[term] if ok.get(n) is True]
+            if natives:
+                kept[term] = natives
+        return kept
+
+    terms = sorted(loanwords)
+    batches = [terms[i : i + LOANWORD_SPELLING_BATCH] for i in range(0, len(terms), LOANWORD_SPELLING_BATCH)]
+    results = await asyncio.gather(*(one_batch(b) for b in batches))
+    kept = {k: v for r in results for k, v in r.items()}
+    logger.info(f"Verification kept {len(kept)} of {len(loanwords)} loanwords")
+    return kept
+
+
+async def _generate_loanword_native_words(
+    loanwords: dict[str, list[str]], language: str, language_name: str, llm: LLMClient
+) -> list[str]:
+    """Lexicon spellings that are also native words (``native_words``): code switching tags them as native."""
+    spellings = {n for natives in loanwords.values() for n in natives}
+    if not spellings:
+        return []
+    prompt = _LOANWORD_NATIVE_WORDS_PROMPT.format(
+        language_name=language_name,
+        language=language,
+        spellings="\n".join(f"{latin}: {', '.join(natives)}" for latin, natives in sorted(loanwords.items())),
+    )
+
+    async def one_run() -> list[str]:
+        text, _ = await llm.generate_text(
+            [{"role": "user", "content": prompt}], response_format={"type": "json_object"}
+        )
+        found = extract_and_load_json(text).get("native_words") or []
+        # A word with no native meaning given is the LLM listing a loanword; a phrase is never one native word.
+        return [
+            w["spelling"]
+            for w in found
+            if isinstance(w, dict)
+            and w.get("spelling") in spellings
+            and " " not in w["spelling"]
+            and str(w.get("native_meaning") or "").strip()
+        ]
+
+    # Keep only the words every run agrees on: single runs add a few borderline loanwords at random.
+    first, *others = await asyncio.gather(*(one_run() for _ in range(LOANWORD_NATIVE_WORDS_RUNS)))
+    return [w for w in first if all(w in o for o in others)]
+
+
+async def _generate_loanwords(
+    language: str,
+    language_name: str,
+    domains: list[str],
+    configs_dir: Path,
+    llm: LLMClient,
+    dry_run: bool,
+    overwrite: bool,
+) -> None:
+    """Generate or extend ``{language}_loanwords.json``: ``{latin: [native spellings, standard first]}``.
+
+    Existing entries and ``native_words`` are kept unless ``overwrite``, so reviewers' corrections
+    survive a rerun. ja, ko and zh lexicons are read by ``cjk.py``; other languages get
+    ``loanwords_path`` set in their ``{language}.json``.
+    """
+    out = configs_dir / f"{language}_loanwords.json"
+    previous = {} if overwrite or not out.exists() else json.loads(out.read_text(encoding="utf-8"))
+    existing = previous.get("loanwords", {})
+
+    terms = await _collect_loanword_terms(language, language_name, domains, configs_dir, llm)
+    terms = [t for t in terms if t not in existing]
+    generated = await _generate_loanword_spellings(terms, language, language_name, llm)
+    generated = await _verify_loanword_spellings(generated, language, language_name, llm)
+
+    config_path = configs_dir / f"{language}.json"
+    cfg_data = json.loads(config_path.read_text(encoding="utf-8")) if config_path.exists() else None
+    if (
+        cfg_data is not None
+        and cfg_data.get("code_switch_phonetic")
+        and (configs_dir / f"{language}_phonetic.json").exists()
+    ):
+        # The phonetic matcher already rescues these (नेटवर्क / network).
+        generated = {k: v for k, v in generated.items() if not phonetic_match(v[0], k, language)}
+    if spell := _SPELLED_LETTERS.get(language):
+        generated = {k: v for k, v in generated.items() if not any(spell(n).lower() == k for n in v)}
+
+    merged = {**generated, **existing}
+    new = generated
+    native_words = list(
+        dict.fromkeys(
+            previous.get("native_words", []) + await _generate_loanword_native_words(new, language, language_name, llm)
+        )
+    )
+    logger.info(f"{len(merged)} loanwords ({len(new)} new), {len(native_words)} native words")
+    if dry_run:
+        logger.info(f"[dry-run] would write {out}")
+        return
+
+    comment = previous.get("_comment") or (
+        f"English terms said in the scenario calls, each mapped to its {language_name}-script spellings "
+        "(standard first). The normalizer maps the Latin term and every listed spelling to the first one. "
+        "native_words: listed spellings that are also native words; code switching tags them as "
+        f"{language_name}. Generated by add_culture_data.py --include-loanwords."
+    )
+    data: dict[str, Any] = {"_comment": comment}
+    if native_words:
+        data["native_words"] = native_words
+    data["loanwords"] = dict(sorted(merged.items()))
+    out.write_text(json.dumps(data, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+    logger.info(f"Wrote {out}")
+    if cfg_data is not None and cfg_data.get("loanwords_path") != out.name:
+        cfg_data["loanwords_path"] = out.name
+        config_path.write_text(json.dumps(cfg_data, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+        logger.info(f"Patched loanwords_path in {config_path.name}")
+
+
+_PHONETIC_RULES_PROMPT = """You are configuring a phonetic matcher for speech-to-text evaluation in {language_name}
+(BCP-47: {language}). Callers mix English into {language_name}, and one transcript may write a word in
+{language_name} script while the other writes it in Latin script ("network" vs its {language_name}
+spelling). The matcher reduces both words to a consonant key and compares the keys.
+
+English words are keyed like this: vowels and y are dropped; c is k (s before e/i/y); ck, q are k;
+ph is f; th is t; sh, tion, sion are S; ch, tch are C; dge, z and soft g are j; v and w are w;
+x is ks; gh is dropped. Doubled letters with no vowel between them count once. So the key alphabet is
+b C d f g h j k l m n p r s S t w.
+
+Give the {language_name}-script side, so that an English word spelled in {language_name} script
+gets the same key as the English word:
+- "script": the Unicode script name of {language_name}'s letters, as used in \\p{{...}} regexes
+  (e.g. "Devanagari", "Arabic", "Cyrillic", "Bengali", "Thai").
+- "consonant_keys": every consonant letter -> its key letters from the alphabet above ("" for a
+  silent letter). Aspirated and plain consonants share a key. Map letters to how they sound in
+  English loanwords.
+- "sign_keys": non-letter signs that are pronounced as a consonant -> key (else {{}}).
+- "nasal_signs": signs for a nasal that takes the place of the next consonant (anusvara-like);
+  keyed m before a labial, else n. "" if none.
+- "labials": only the letters for p, b, bh, m, never f or ph (an English "nf" stays n). "" if no
+  nasal_signs.
+- "vowels": every independent vowel letter and vowel sign, as one string. Include long-vowel
+  letters (e.g. alif, waw, yeh used as vowels) only when they always spell a vowel.
+- "inherent_vowel": true when a consonant without a vowel sign is read with a vowel (abugidas).
+- "virama": the vowel-killing sign, "" if none. "nukta": the dot modifier sign, "" if none.
+- "first_vowel": each vowel letter or sign -> the English vowel letters it may be spelled with
+  in a loanword (e.g. a long a -> "ao", a short i -> "iey"). The first vowels of the two words
+  must be compatible.
+- "first_vowel_any": vowel letters that match any English vowel ("" if none).
+- "first_vowel_glides": vowel + next letter pairs that spell an English diphthong (the "i" of
+  flight, license), as [{{"vowels": "<vowels>", "before": "<next letters>", "adds": "<English vowel
+  letters>"}}] (else []). The next letter is often an independent vowel letter; list it in "before".
+- "test_pairs": 40 English loanwords said in customer-service calls (airline, IT help desk, HR),
+  each as ["<english word>", "<{language_name} spelling>"], single words of 3+ consonants.
+
+Return ONLY JSON with those keys.{feedback}"""
+
+_PHONETIC_RETRY_FEEDBACK = """
+
+A previous answer is below. With it, these loanwords did not get the same key on both sides
+(english, {language_name}, english keys, {language_name} key):
+{failures}
+Fix the tables so they match, without making unrelated words match. Previous answer:
+{previous}"""
+
+_PHONETIC_STOPLIST_PROMPT = """These are {language_name} (BCP-47: {language}) words from customer-service calls. A speech-to-text
+system that mixes English and {language_name} may write a native word as an English word that
+sounds alike but means something else ({example}).
+
+For each word that is a native {language_name} word (not an English loanword) and has such an
+English look-alike, give the English words. Each must be a real, common English dictionary word
+with an unrelated meaning. Never give the {language_name} word itself written in Latin letters
+(a romanization like "{romanized}"): that is the same word and is correct. Omit every other word;
+most words have none.
+
+Return ONLY JSON, with the usual Latin-letter spelling of each word you list:
+{{"<word>": {{"romanized": "<word in Latin letters>",
+             "look_alikes": [{{"english": "<english word>", "meaning": "<its English meaning>"}}, ...]}}, ...}}
+
+=== WORDS ===
+{words}"""
+
+_PHONETIC_ENGLISH_CHECK_PROMPT = """For each word below, answer true only if it is a real English word (in a standard English
+dictionary) that an English speech-to-text system could output. Answer false for words of other
+languages written in Latin letters, misspellings and made-up words.
+
+Return ONLY JSON: {{"<word>": true, "<word>": false, ...}}
+
+=== WORDS ===
+{words}"""
+
+PHONETIC_RETRIES = 2  # Extra table attempts, each told which test pairs failed.
+PHONETIC_STOPLIST_BATCH = 150  # Max native words per look-alike LLM call; batches run concurrently.
+
+
+def _phonetic_failures(rules: PhoneticRules, pairs: list[tuple[str, str]], language: str) -> list[tuple[str, str]]:
+    return [(en, nat) for en, nat in pairs if not phonetic_match(nat, en, language, rules)]
+
+
+async def _generate_phonetic_tables(language: str, language_name: str, llm: LLMClient) -> dict[str, Any] | None:
+    """The matcher's tables for *language*, retried on the LLM's own test pairs that fail to match.
+
+    The loanwords file is no test set: it only keeps the terms the matcher does not rescue.
+    """
+    best: tuple[float, dict[str, Any]] | None = None
+    feedback = ""
+    for attempt in range(PHONETIC_RETRIES + 1):
+        prompt = _PHONETIC_RULES_PROMPT.format(language_name=language_name, language=language, feedback=feedback)
+        text, _ = await llm.generate_text(
+            [{"role": "user", "content": prompt}], response_format={"type": "json_object"}
+        )
+        data = extract_and_load_json(text)
+        llm_pairs = [tuple(p) for p in data.pop("test_pairs", []) if isinstance(p, list) and len(p) == 2]
+        try:
+            rules = PhoneticRules.from_dict(data)
+        except (KeyError, TypeError, regex.error) as e:
+            logger.warning(f"Phonetic tables attempt {attempt + 1} invalid: {e}")
+            continue
+        pairs = [(en.lower(), nat) for en, nat in llm_pairs]
+        failures = _phonetic_failures(rules, pairs, language)
+        score = 1 - len(failures) / max(len(pairs), 1)
+        logger.info(
+            f"Phonetic tables attempt {attempt + 1}: {len(pairs) - len(failures)}/{len(pairs)} test pairs match"
+        )
+        if best is None or score > best[0]:
+            best = (score, data)
+        if not failures:
+            break
+        feedback = _PHONETIC_RETRY_FEEDBACK.format(
+            language_name=language_name,
+            failures="\n".join(
+                f"{en}, {nat}, {sorted(latin_keys(en))}, {native_key(nat, rules)}" for en, nat in failures[:40]
+            ),
+            previous=json.dumps(data, ensure_ascii=False),
+        )
+    return best[1] if best else None
+
+
+def _native_call_words(language: str, domains: list[str], rules: PhoneticRules) -> list[str]:
+    """Words of the translated starting utterances, in the language's script and long enough to be matched."""
+    words: set[str] = set()
+    for domain in domains:
+        for record in json.loads((DATA_DIR / f"{domain}_dataset.json").read_text(encoding="utf-8")):
+            utterance = (record.get("starting_utterances") or {}).get(language) or ""
+            words.update(normalize_text(utterance, language).split())
+    return sorted(w for w in words if rules.word.fullmatch(w) and len(native_key(w, rules)) >= MIN_KEY_CONSONANTS)
+
+
+async def _generate_phonetic_stoplist(
+    language: str, language_name: str, domains: list[str], configs_dir: Path, rules: PhoneticRules, llm: LLMClient
+) -> list[list[str]]:
+    """(native word, English look-alike) pairs the matcher would wrongly accept."""
+    path = configs_dir / f"{language}_loanwords.json"
+    loan_spellings = {n for natives in load_loanwords(path).values() for n in natives} if path.exists() else set()
+    words = [w for w in _native_call_words(language, domains, rules) if w not in loan_spellings]
+
+    async def one_batch(batch: list[str]) -> list[list[str]]:
+        prompt = _PHONETIC_STOPLIST_PROMPT.format(
+            language_name=language_name,
+            language=language,
+            example='Hindi कमरा "room" written as "camera"',
+            romanized="kamra",
+            words="\n".join(batch),
+        )
+        text, _ = await llm.generate_text(
+            [{"role": "user", "content": prompt}], response_format={"type": "json_object"}
+        )
+        pairs = []
+        for w, entry in extract_and_load_json(text).items():
+            if w not in batch or not isinstance(entry, dict):
+                continue
+            romanized = str(entry.get("romanized") or "").strip().lower()
+            for en in entry.get("look_alikes") or []:
+                if not (isinstance(en, dict) and isinstance(en.get("english"), str)):
+                    continue
+                english = en["english"].strip().lower()
+                # Romanized speech is correct, so a look-alike equal to it, or with no English meaning, is dropped.
+                if english != romanized and str(en.get("meaning") or "").strip():
+                    pairs.append([w, english])
+        return pairs
+
+    batches = [words[i : i + PHONETIC_STOPLIST_BATCH] for i in range(0, len(words), PHONETIC_STOPLIST_BATCH)]
+    results = await asyncio.gather(*(one_batch(b) for b in batches))
+    # Only pairs the matcher would accept need blocking.
+    candidates = {(w, en) for r in results for w, en in r if phonetic_match(w, en, language, rules)}
+    if candidates:
+        prompt = _PHONETIC_ENGLISH_CHECK_PROMPT.format(words="\n".join(sorted({en for _, en in candidates})))
+        text, _ = await llm.generate_text(
+            [{"role": "user", "content": prompt}], response_format={"type": "json_object"}
+        )
+        english = extract_and_load_json(text)
+        candidates = {(w, en) for w, en in candidates if english.get(en) is True}
+    stoplist = sorted(candidates)
+    logger.info(f"Phonetic stoplist: {len(stoplist)} pairs from {len(words)} native words")
+    return [list(p) for p in stoplist]
+
+
+async def _generate_phonetic(
+    language: str,
+    language_name: str,
+    domains: list[str],
+    configs_dir: Path,
+    llm: LLMClient,
+    dry_run: bool,
+    overwrite: bool,
+) -> None:
+    """Generate ``{language}_phonetic.json`` and set ``code_switch_phonetic`` in ``{language}.json``.
+
+    An existing file keeps its tables unless ``overwrite``; its stoplist is extended.
+    """
+    out = configs_dir / f"{language}_phonetic.json"
+    previous = None if overwrite or not out.exists() else json.loads(out.read_text(encoding="utf-8"))
+    tables = previous or await _generate_phonetic_tables(language, language_name, llm)
+    if tables is None:
+        logger.warning(f"No valid phonetic tables for {language_name} — skipping code_switch_phonetic")
+        return
+    rules = PhoneticRules.from_dict({**tables, "stoplist": []})
+    stoplist = await _generate_phonetic_stoplist(language, language_name, domains, configs_dir, rules, llm)
+    stoplist = [list(p) for p in dict.fromkeys(tuple(p) for p in (tables.get("stoplist") or []) + stoplist)]
+    if dry_run:
+        logger.info(f"[dry-run] would write {out}")
+        return
+    data = {
+        "_comment": tables.get("_comment")
+        or (
+            f"Tables for the code_switch_phonetic matcher (code_switch.py): each {language_name} word is reduced "
+            "to an English-style consonant key and compared with the keys of the Latin word. See README.md, "
+            "code_switch_phonetic. Generated by add_culture_data.py --code-switch-phonetic."
+        ),
+        **{k: v for k, v in tables.items() if k not in ("_comment", "stoplist")},
+        "stoplist": stoplist,
+    }
+    out.write_text(json.dumps(data, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+    phonetic_rules.cache_clear()
+    logger.info(f"Wrote {out}")
+    config_path = configs_dir / f"{language}.json"
+    cfg_data = json.loads(config_path.read_text(encoding="utf-8"))
+    if not cfg_data.get("code_switch_phonetic"):
+        cfg_data["code_switch_phonetic"] = True
+        config_path.write_text(json.dumps(cfg_data, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+        logger.info(f"Set code_switch_phonetic in {config_path.name}")
+
+
 async def update_wer_normalizer_config(
     language: str,
     language_name: str,
@@ -1301,12 +2278,20 @@ async def update_wer_normalizer_config(
     dry_run: bool,
     include_spelling_variation: bool,
     overwrite: bool = False,
+    include_loanwords: bool = False,
+    domains: list[str] | None = None,
+    code_switch_languages: list[str] | None = None,
+    code_switch_phonetic: bool = False,
 ) -> None:
     """Generate the WER normalizer JSON config for *language*.
 
     Steps:
     1. Generate ``configs/{language}.json`` via LLM (validated against LanguageConfig schema).
     2. Optionally generate ``configs/{language}_spelling.json`` when --include-spelling-variation.
+    3. Optionally generate ``configs/{language}_phonetic.json`` when --code-switch-phonetic
+       (before the loanwords, which skip terms the matcher already rescues).
+    4. Optionally generate or extend ``configs/{language}_loanwords.json`` when --include-loanwords.
+    5. Optionally set ``code_switch_languages`` when --code-switch-language is given.
     """
     config_path = configs_dir / f"{language}.json"
     if config_path.exists() and not overwrite:
@@ -1330,6 +2315,24 @@ async def update_wer_normalizer_config(
                 cfg_data["spelling_map_path"] = f"{language}_spelling.json"
                 config_path.write_text(json.dumps(cfg_data, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
                 logger.info(f"Patched spelling_map_path in {config_path.name}")
+
+    if code_switch_phonetic and not config_path.exists():
+        logger.info(f"No WER config for {language_name} — skipping code_switch_phonetic")
+    elif code_switch_phonetic:
+        logger.info(f"Generating phonetic matcher tables for {language_name}")
+        await _generate_phonetic(language, language_name, domains or [], configs_dir, llm, dry_run, overwrite)
+
+    if include_loanwords:
+        logger.info(f"Generating loanwords for {language_name}")
+        await _generate_loanwords(language, language_name, domains or [], configs_dir, llm, dry_run, overwrite)
+
+    if code_switch_languages and not config_path.exists():
+        logger.info(f"No WER config for {language_name} — skipping code_switch_languages")
+    elif code_switch_languages and not dry_run:
+        cfg_data = json.loads(config_path.read_text(encoding="utf-8"))
+        cfg_data["code_switch_languages"] = code_switch_languages
+        config_path.write_text(json.dumps(cfg_data, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+        logger.info(f"Set code_switch_languages={code_switch_languages} in {config_path.name}")
 
 
 def update_language_display_names(
@@ -1537,6 +2540,35 @@ def main() -> int:
             "Also generate a {lang}_spelling.json mapping for regional spelling variants "
             "(e.g. colour→color). Only needed for languages with significant orthographic "
             "divergence between dialects. English already ships one; most others don't need it."
+        ),
+    )
+    ap.add_argument(
+        "--include-loanwords",
+        action="store_true",
+        help=(
+            "Also generate or extend {lang}_loanwords.json, mapping English terms from the scenarios "
+            "(slack→スラック) to their native-script spellings. Existing entries are kept unless --overwrite-all. "
+            "Meant for languages not written in Latin script. Can be combined with --include-spelling-variation."
+        ),
+    )
+    ap.add_argument(
+        "--code-switch-language",
+        dest="code_switch_languages",
+        action="append",
+        help=(
+            "Language speakers mix in (repeatable), e.g. 'en' for Hindi. Sets code_switch_languages in the WER "
+            "config, so stt_wer does not count a word as wrong when it is correct in that language's rules. "
+            "Needs a language not written in Latin script; use with --include-loanwords."
+        ),
+    )
+    ap.add_argument(
+        "--code-switch-phonetic",
+        action="store_true",
+        help=(
+            "Also generate {lang}_phonetic.json and set code_switch_phonetic, so stt_wer accepts a word written "
+            "in the native script on one side and in Latin on the other when both sound the same "
+            "(नेटवर्क / network). Use with --code-switch-language en. An existing file keeps its tables "
+            "unless --overwrite-all; its stoplist is extended."
         ),
     )
     ap.add_argument(

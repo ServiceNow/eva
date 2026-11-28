@@ -30,6 +30,28 @@ from eva.utils.wer_normalization.whisper_normalizer.basic import (
 CONFIGS_DIR = Path(__file__).parent / "configs"
 
 
+def load_loanwords(path: Path) -> dict[str, list[str]]:
+    """Read a ``<lang>_loanwords.json``: ``{"loanwords": {latin: [native, ...]}}``, standard spelling first.
+
+    A variant spelling that is also a native word (``native_words``; ko 써 "use" for sir 서) is
+    left out, so it is never rewritten to the standard spelling.
+    """
+    with path.open(encoding="utf-8") as f:
+        data = json.load(f)
+    native_words = set(data.get("native_words", []))
+    return {
+        latin: [natives[0], *(n for n in natives[1:] if n not in native_words)]
+        for latin, natives in data["loanwords"].items()
+    }
+
+
+def load_loanword_native_words(path: Path) -> list[str]:
+    """Lexicon spellings that are also ordinary native words (``native_words``; पास "near")."""
+    with path.open(encoding="utf-8") as f:
+        words: list[str] = json.load(f).get("native_words", [])
+    return words
+
+
 class LanguageConfig(BaseModel):
     """Per-language normalization config.
 
@@ -101,6 +123,9 @@ class LanguageConfig(BaseModel):
     thousand_separators: list[str] = Field(default_factory=list)  # any of: comma|dot|space
     decimal_separator: str = "dot"  # dot | comma
     spelling_map_path: str | None = None
+    # ``<lang>_loanwords.json``: maps a loanword in Latin script and its native
+    # spellings to the first native spelling. Applied after ``spelling_map_path``.
+    loanwords_path: str | None = None
     # For scripts where combining marks are linguistically essential
     # (Devanagari, Bengali, Tamil, Arabic, Hebrew, Thai). When true, the
     # outer text normalizer uses ``remove_symbols_keep_marks`` instead of
@@ -656,6 +681,27 @@ class GenericTextNormalizer(BaseTextNormalizer):
             with open(CONFIGS_DIR / config.spelling_map_path) as f:
                 # Values are compared against folded text, so fold them too.
                 self.spelling_map = {k: self._fold(v) for k, v in json.load(f).items()}
+        # Latin loanword or native variant -> standard native spelling (folded).
+        self.loanword_map: dict[str, str] = {}
+        if config.loanwords_path:
+            for latin, natives in load_loanwords(CONFIGS_DIR / config.loanwords_path).items():
+                standard = self._fold(natives[0])
+                self.loanword_map[latin] = standard
+                self.loanword_map.update({self._fold(n): standard for n in natives[1:]})
+        # Whole words or phrases (north carolina -> नॉर्थ कैरोलिना), longest first.
+        self._loanword_re = (
+            re.compile(
+                r"(?<!\S)(?:" + "|".join(map(re.escape, sorted(self.loanword_map, key=len, reverse=True))) + r")(?!\S)"
+            )
+            if self.loanword_map
+            else None
+        )
+
+    def map_loanwords(self, s: str) -> str:
+        """Map lexicon loanwords (Latin or native variant) in normalized text to the standard native spelling."""
+        if self._loanword_re is None:
+            return s
+        return self._loanword_re.sub(lambda m: self.loanword_map[m.group()], self._collapse_whitespace(s))
 
     def __call__(self, s: str) -> str:
         s = s.lower()
@@ -688,6 +734,7 @@ class GenericTextNormalizer(BaseTextNormalizer):
 
         if self.spelling_map:
             s = " ".join(self.spelling_map.get(w, w) for w in s.split())
+        s = self.map_loanwords(s)
 
         s = re.sub(r"(\d+)\s*([$¢€£])", r"\2\1", s)
         s = re.sub(r"(?<=[$¢€£])\s+(?=\d)", "", s)
