@@ -201,7 +201,7 @@ The editor covers all variables grouped by tab (API keys, voice pipeline, model 
 
 ### Adding a Language
 
-**1. Run `add_culture_data.py`** — handles all one-time setup: generates culturally appropriate names and translated utterances for every dataset record, translates the assistant's opening greeting into `configs/agents/initial_messages.yaml`, generates a WER normalizer config, and patches `.env.example` with the new agent ID stubs.
+**1. Run `add_culture_data.py`** — handles all one-time setup: generates culturally appropriate names and translated utterances for every dataset record, translates scenario alias names, translates the assistant's opening greeting into `configs/agents/initial_messages.yaml`, generates a WER normalizer config, and patches `.env.example` with the new agent ID stubs.
 
 ```bash
 PYTHONPATH=src python scripts/add_culture_data.py \
@@ -223,7 +223,27 @@ PYTHONPATH=src python scripts/add_culture_data.py \
     --include-spelling-variation
 ```
 
-See the script's `--help` for the full argument reference.
+For languages not written in Latin script, speakers often say English words mid-sentence (e.g. Hindi "network", Japanese "slack"). Three optional flags let `stt_wer` score these fairly:
+
+| Flag | What it does |
+|---|---|
+| `--include-loanwords` | Generates `<lang>_loanwords.json`, mapping English terms from the scenarios to their native-script spellings, so either form counts as correct. Existing entries are kept on re-run, so hand corrections survive. |
+| `--code-switch-language en` | Records the language speakers mix in, so `stt_wer` re-checks error regions with that language's rules (e.g. `seven बजे` vs `7 बजे` is not an error). Repeatable. |
+| `--code-switch-phonetic` | Generates `<lang>_phonetic.json` so a word in native script on one side and Latin on the other counts as correct when both sound the same (e.g. `नेटवर्क` / `network`). Currently used for Hindi. |
+
+Example for Hindi:
+
+```bash
+PYTHONPATH=src python scripts/add_culture_data.py \
+    --language hi \
+    --language-name Hindi \
+    --auto-generate-names \
+    --include-loanwords \
+    --code-switch-language en \
+    --code-switch-phonetic
+```
+
+Other useful options: `--domain` (limit to one domain), `--record-id` (mutate a single record to spot-check a diff), `--llm-model` (override the generation model), and `--overwrite` (regenerate existing entries). See the script's `--help` for the full reference.
 
 **2. Add your ElevenLabs agent IDs** — the script adds the variable stubs to `.env.example`; fill in the values in your `.env` (or use the config editor's **User Config** tab):
 
@@ -240,7 +260,7 @@ EVA_LANGUAGE=it EVA_DOMAIN=airline python main.py
 
 #### WER normalization for new languages
 
-There are some automatically generated rules for WER calculation which will be generated with the `add_culture_data.py` script. To see the full implications of this auto generation, see [metrics/stt_wer.md](docs/metrics/stt_wer.md).
+The WER rules (number words, fillers, abbreviations, loanwords, etc.) are LLM-generated, so review them before relying on scores, especially the loanword lists and the phonetic stoplist, ideally against real call transcripts. Configs live in `src/eva/utils/wer_normalization/configs/` and can be edited by hand; changes take effect immediately. See the [configs README](src/eva/utils/wer_normalization/configs/README.md) for a field-by-field reference and [metrics/stt_wer.md](docs/metrics/stt_wer.md) for how the metric uses them.
 
 ### Exploring Results
 
