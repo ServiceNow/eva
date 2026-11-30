@@ -566,7 +566,44 @@ class LiteLLMClient:
         The caller (system.py) stores ``responses_output_items`` from stats on the
         assistant message so the next iteration injects them back into the input.
         """
-        kwargs = self._build_responses_kwargs(messages, tools)
+        # Resolve model credentials from router config (handles Azure, custom api_base, etc.)
+        litellm_params = self._get_router_litellm_params()
+        litellm_model = litellm_params.get("model", self.model)
+
+        # Resolve api_key (may be "os.environ/VAR_NAME")
+        raw_key = litellm_params.get("api_key", "")
+        if raw_key.startswith("os.environ/"):
+            raw_key = os.environ.get(raw_key.split("/", 1)[1], "")
+        api_key = raw_key or None
+
+        api_base = litellm_params.get("api_base") or None
+
+        # reasoning_effort from litellm_params (set in EVA_MODEL_LIST deployment config)
+        reasoning_effort = litellm_params.get("reasoning_effort")
+
+        instructions, input_items = self._convert_messages_for_responses_api(messages)
+
+        kwargs: dict[str, Any] = {
+            "model": litellm_model,
+            "input": input_items,
+            "store": False,
+            "include": ["reasoning.encrypted_content"],
+        }
+        if reasoning_effort:
+            kwargs["reasoning"] = {"effort": reasoning_effort}
+        if instructions:
+            kwargs["instructions"] = instructions
+        if tools:
+            kwargs["tools"] = self._convert_tools_for_responses_api(tools)
+            kwargs["tool_choice"] = "auto"
+        if api_key:
+            kwargs["api_key"] = api_key
+        if api_base:
+            kwargs["api_base"] = api_base
+        # Gateways (e.g. an LLM proxy routing on a request-metadata header) may need these passed through
+        for passthrough in ("extra_headers", "extra_query"):
+            if litellm_params.get(passthrough):
+                kwargs[passthrough] = litellm_params[passthrough]
 
         last_exception = None
         for attempt in range(max_retries + 1):

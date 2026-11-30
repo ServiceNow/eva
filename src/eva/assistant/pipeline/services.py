@@ -57,6 +57,7 @@ from websockets.asyncio.client import connect as websocket_connect
 from eva.assistant.pipeline.alm_base import BaseALMClient
 from eva.assistant.pipeline.alm_gemini import ALMGeminiClient
 from eva.assistant.pipeline.alm_vllm import ALMvLLMClient
+from eva.assistant.pipeline.krisp_stt import SUPPORTED_LANGUAGE_HINTS, KrispSTTService
 from eva.assistant.pipeline.nvidia_baseten import BasetenSTTService, BasetenTTSService
 from eva.assistant.pipeline.realtime_llm import InstrumentedRealtimeLLMService
 from eva.models.agents import AgentConfig
@@ -120,7 +121,7 @@ def create_stt_service(
     Based on create_stt_service() from chatbot.py.
 
     Args:
-        model: STT model identifier (deepgram, deepgram-flux, openai, assemblyai, cartesia, cartesia-multilingual, nvidia)
+        model: STT model identifier (deepgram, deepgram-flux, openai, assemblyai, cartesia, cartesia-multilingual, krisp, nvidia)
         params: Model-specific parameters (may include 'alias' key which is ignored here)
         language_code: Language code for transcription
 
@@ -241,6 +242,29 @@ def create_stt_service(
                 language=base_language(language_code),
                 **elevenlabs_settings_kwargs,
             ),
+        )
+
+    elif model_lower == "krisp":
+        # Krisp realtime STT (agents model). api_key is the master key; the service exchanges it
+        # for a short-lived session token. Turn ends are driven by Silero VAD via a "finalize" message.
+        if not api_key:
+            raise ValueError("api_key required in STT_PARAMS for Krisp STT")
+        base_lang = language_code.split("-")[0].lower()
+        language_hints = params.get("language_hints") or (
+            [base_lang] if base_lang in SUPPORTED_LANGUAGE_HINTS else None
+        )
+        logger.info(f"Using Krisp STT: {params.get('model', 'krisp-realtime-stt-agents-v1')}")
+        krisp_kwargs = {
+            k: params[k]
+            for k in ("url", "token_url", "usage_type", "token_ttl_minutes", "vocabulary", "turn")
+            if k in params
+        }
+        return KrispSTTService(
+            api_key=api_key,
+            model=params.get("model", "krisp-realtime-stt-agents-v1"),
+            sample_rate=params.get("sample_rate", SAMPLE_RATE),  # input rate; the service resamples to 16 kHz
+            language_hints=language_hints,
+            **krisp_kwargs,
         )
 
     elif model_lower == "nvidia":
