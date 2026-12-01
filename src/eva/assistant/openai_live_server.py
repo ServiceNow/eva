@@ -35,6 +35,7 @@ from eva.utils.audio_utils import (
     sync_buffer_to_position,
 )
 from eva.utils.logging import get_logger
+from eva.utils.culture import get_language_addendum
 
 logger = get_logger(__name__)
 
@@ -90,6 +91,20 @@ def load_live_prompts(agent_config_path: str | Path) -> tuple[str, str]:
 
 
 def build_function_tools(agent: AgentConfig) -> list[dict]:
+def build_live_instructions(agent_config_path: str | Path, language: str, backchanneling: str) -> tuple[str, str]:
+    """Return the (frontend, backend) instructions GPT-Live receives, without the date prefix.
+
+    Fills the backchannel policy and appends the run's language addendum to both prompts: the same
+    addendum the other pipelines get through ``agent.instructions``. The metrics runner calls this too,
+    so judges see the instructions the Live models were given.
+    """
+    frontend, backend = load_live_prompts(agent_config_path)
+    frontend = frontend.replace(BACKCHANNEL_PLACEHOLDER, BACKCHANNEL_POLICIES[backchanneling])
+    addendum = get_language_addendum(language)
+    if addendum:
+        frontend = f"{frontend.rstrip()}\n\n{addendum}"
+        backend = f"{backend.rstrip()}\n\n{addendum}"
+    return frontend, backend
     """Convert agent tools to the flat function-tool format used in ``delegation.responses.tools``."""
     return [
         {
@@ -196,7 +211,37 @@ INPUT_RATE_LOG_INTERVAL_S = 5.0  # how often to log what we sent Live
 
 _MAX_LATENCY_MS = 30_000
 _INTERRUPTED_SUFFIX = " [interrupted]"
-_SENTENCE_END = (".", "?", "!", "…")
+# Sentence-final punctuation by base language code. Non-Latin languages keep the ASCII marks, which the model
+# still writes after English words and in mixed text.
+_DEFAULT_SENTENCE_END = (".", "?", "!", "…")
+_SENTENCE_END_BY_LANGUAGE = {
+    "hi": (*_DEFAULT_SENTENCE_END, "।"),
+    "ja": (*_DEFAULT_SENTENCE_END, "。", "！", "？", "｡", "．"),
+}
+# Japanese is written without spaces, so one delta can end a sentence and start the next ("ます。少々"). Only
+# these full-width marks split inside a delta: an ASCII "." there is more likely "3.5" than a sentence end.
+_IN_DELTA_SENTENCE_END_BY_LANGUAGE = {"ja": ("。", "！", "？", "｡")}
+# Closing quotes/brackets that may follow the sentence-final mark (e.g. 「…ます。」).
+_TRAILING_CLOSERS = "\"'”’」』）)】]»"
+
+
+def _base_language(language: str) -> str:
+    return language.split("-")[0].lower()
+
+
+def _ends_sentence(text: str, marks: tuple[str, ...]) -> bool:
+    return text.rstrip().rstrip(_TRAILING_CLOSERS).rstrip().endswith(marks)
+
+
+def _sentence_split_index(text: str, marks: tuple[str, ...]) -> int:
+    """Index just past the last sentence end (and its closing quotes) in ``text``, or -1 if there is none."""
+    for i in range(len(text) - 1, -1, -1):
+        if text[i] in marks:
+            j = i + 1
+            while j < len(text) and text[j] in _TRAILING_CLOSERS:
+                j += 1
+            return j
+    return -1
 
 
 @dataclass
@@ -311,7 +356,10 @@ class TurnTracker:
     caller-supplied wall-clock epoch milliseconds.
     """
 
-    def __init__(self) -> None:
+    def __init__(self, language: str = "en") -> None:
+        base = _base_language(language)
+        self._sentence_end = _SENTENCE_END_BY_LANGUAGE.get(base, _DEFAULT_SENTENCE_END)
+        self._in_delta_sentence_end = _IN_DELTA_SENTENCE_END_BY_LANGUAGE.get(base)
         self._user_parts: list[str] = []
         self._user_start_ms: int | None = None
         self._user_stop_ms: int | None = None
@@ -379,12 +427,18 @@ class TurnTracker:
         if self._asst_first_delta_ms is None:
             self._asst_first_delta_ms = now_ms
         self._last_activity_ms = now_ms
-        if (
-            self._split_at_sentence_end
-            and self._asst_interrupted_at_ms is None
-            and delta.rstrip().endswith(_SENTENCE_END)
-        ):
-            events += self._flush_assistant(interrupted=False)
+        if self._split_at_sentence_end and self._asst_interrupted_at_ms is None:
+            if _ends_sentence(delta, self._sentence_end):
+                events += self._flush_assistant(interrupted=False)
+            elif self._in_delta_sentence_end:
+                cut = _sentence_split_index(delta, self._in_delta_sentence_end)
+                if cut > 0 and delta[cut:].strip():
+                    self._asst_parts[-1] = delta[:cut]
+                    events += self._flush_assistant(interrupted=False)
+                    self._asst_parts.append(delta[cut:])
+                    self._asst_open = True
+                    self._asst_first_delta_ms = now_ms
+                    self._last_activity_ms = now_ms
         return events
 
     def on_audio_chunk(self, loud: bool, now_ms: int) -> float | None:
@@ -406,7 +460,7 @@ class TurnTracker:
         text = "".join(self._asst_parts).strip()
         if not text or self._asst_interrupted_at_ms is not None:
             return []
-        if text.endswith(_SENTENCE_END):
+        if _ends_sentence(text, self._sentence_end):
             return self._flush_assistant(interrupted=False)
         # The acknowledgement is still being spoken: split at the end of its current sentence.
         self._split_at_sentence_end = True
@@ -496,14 +550,15 @@ class OpenAILiveAssistantServer(AbstractAssistantServer):
         self._model: str = s2s_params["model"]
         self._audio_sample_rate = LIVE_SAMPLE_RATE
 
-        frontend, backend = load_live_prompts(self.agent_config_path)
-        frontend = frontend.replace(BACKCHANNEL_PLACEHOLDER, BACKCHANNEL_POLICIES[self.pipeline_config.backchanneling])
+        frontend, backend = build_live_instructions(
+            self.agent_config_path, self.language, self.pipeline_config.backchanneling
+        )
         self._frontend_instructions = with_current_date(frontend, self.current_date_time)
         self._backend_instructions = with_current_date(backend, self.current_date_time)
         self._tools: list[dict] = build_function_tools(self.agent)
         self._optional_params: dict[str, set[str]] = optional_param_names(self.agent)
 
-        self._tracker = TurnTracker()
+        self._tracker = TurnTracker(language=self.language)
         self._started = asyncio.Event()
         # Per-session flags so the first audio chunk / transcript is logged once (diagnosing a silent start).
         self._logged_first_audio = False

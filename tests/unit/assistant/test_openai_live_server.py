@@ -25,6 +25,7 @@ from eva.assistant.openai_live_server import (
     TurnTracker,
     build_function_tools,
     build_session_config,
+    build_live_instructions,
     drop_empty_optional_args,
     load_live_prompts,
     optional_param_names,
@@ -34,6 +35,7 @@ from eva.models.agents import AgentConfig, AgentTool, AgentToolParameter
 from eva.models.config import ModelConfig
 from eva.utils.audio_utils import pcm16_24k_to_mulaw_8k
 
+from eva.utils.culture import get_language_addendum
 REPO_ROOT = Path(__file__).resolve().parents[3]
 AIRLINE_YAML = REPO_ROOT / "configs" / "agents" / "airline_agent.yaml"
 
@@ -339,6 +341,49 @@ class TestTurnTracker:
         assert t.finalize(9000) == [TurnEvent("assistant", "Found it. Your flight is confirmed.", "3000")]
 
 
+    @pytest.mark.parametrize("ack", ["確認いたします。", "確認しますね！", "よろしいですか？", "「確認します。」"])
+    def test_tool_call_splits_after_cjk_sentence_end(self, ack):
+        t = TurnTracker(language="ja")
+        t.on_output_transcript(ack, 1000)
+        assert t.on_tool_call(1500) == [TurnEvent("assistant", ack, "1000")]
+        t.on_output_transcript("予約が見つかりました。", 3000)
+        assert t.finalize(9000) == [TurnEvent("assistant", "予約が見つかりました。", "3000")]
+
+    def test_cjk_marks_are_not_sentence_ends_in_english(self):
+        t = TurnTracker()
+        t.on_output_transcript("確認します。", 1000)
+        assert t.on_tool_call(1500) == []
+
+    def test_cjk_comma_is_not_a_sentence_end(self):
+        t = TurnTracker(language="ja")
+        t.on_output_transcript("はい、", 1000)
+        assert t.on_tool_call(1100) == []
+        assert t.on_output_transcript("確認します。", 1200) == [TurnEvent("assistant", "はい、確認します。", "1000")]
+
+    def test_tool_call_splits_after_danda_in_hindi(self):
+        t = TurnTracker(language="hi-IN")
+        t.on_output_transcript("मैं जाँच करता हूँ।", 1000)
+        assert t.on_tool_call(1500) == [TurnEvent("assistant", "मैं जाँच करता हूँ।", "1000")]
+
+    @pytest.mark.parametrize("language", ["en", "ja"])
+    @pytest.mark.parametrize("delta", [" 3.5", " Dr. Smith"])
+    def test_deferred_split_does_not_cut_at_a_period_inside_a_delta(self, language, delta):
+        t = TurnTracker(language=language)
+        t.on_output_transcript("Your fare is", 1000)
+        assert t.on_tool_call(1100) == []
+        assert t.on_output_transcript(delta, 1200) == []
+        assert t.finalize(9000) == [TurnEvent("assistant", f"Your fare is{delta}", "1000")]
+
+    def test_deferred_split_inside_a_delta_without_spaces(self):
+        t = TurnTracker(language="ja")
+        t.on_output_transcript("少々お待ち", 1000)
+        assert t.on_tool_call(1100) == []
+        assert t.on_output_transcript("ください。ご予約", 1200) == [
+            TurnEvent("assistant", "少々お待ちください。", "1000")
+        ]
+        t.on_output_transcript("が見つかりました。", 1300)
+        assert t.finalize(9000) == [TurnEvent("assistant", "ご予約が見つかりました。", "1200")]
+
 class TestEmptyOptionalArgs:
     def test_optional_param_names_per_tool(self):
         tool = AgentTool(
@@ -549,7 +594,9 @@ def _agent() -> AgentConfig:
     )
 
 
-def _make_server(tmp_path, s2s_params=None, prompts=True, parallel_tool_calls=None) -> OpenAILiveAssistantServer:
+def _make_server(
+    tmp_path, s2s_params=None, prompts=True, parallel_tool_calls=None, language="en"
+) -> OpenAILiveAssistantServer:
     agent_yaml = _write_agent_dir(
         tmp_path, {"frontend_instructions": "FRONT", "backend_instructions": "BACK"} if prompts else None
     )
@@ -569,10 +616,22 @@ def _make_server(tmp_path, s2s_params=None, prompts=True, parallel_tool_calls=No
             port=0,
             conversation_id="conv",
         )
+            language=language,
 
 
 class TestServerInit:
     @pytest.mark.parametrize("missing", ["model", "api_key", "delegation_model"])
+    def test_language_addendum_reaches_voice_and_delegation_prompts(self, tmp_path):
+        addendum = get_language_addendum("ja")
+        cfg = _make_server(tmp_path, language="ja")._build_session_config()
+        assert cfg["instructions"] == f"Today is 2026-10-28 12:00.\n\nFRONT\n\n{addendum}"
+        assert cfg["delegation"]["responses"]["instructions"] == f"Today is 2026-10-28 12:00.\n\nBACK\n\n{addendum}"
+
+    def test_english_gets_no_language_addendum(self, tmp_path):
+        assert build_live_instructions(
+            _write_agent_dir(tmp_path, {"frontend_instructions": "F", "backend_instructions": "B"}), "en", "auto"
+        ) == ("F", "B")
+
     def test_missing_required_s2s_param_raises_value_error(self, tmp_path, missing):
         params = {k: v for k, v in S2S_PARAMS.items() if k != missing}
         with pytest.raises(ValueError, match=missing):
