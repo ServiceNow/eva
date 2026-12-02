@@ -89,11 +89,14 @@ _JP_LARGE: dict[str, int] = {"万": 10_000, "億": 100_000_000, "兆": 1_000_000
 _JP_NUM_RE = re.compile(r"[〇零一二三四五六七八九十百千万億兆]+")
 _JP_PUNCT_RE = re.compile(r"[。、・「」『』【】〔〕〈〉《》〜～！？…—―]")
 _RE_ANY_WHITESPACE = re.compile(r"\s+")
+# Hesitation sounds only, which an STT often leaves out. Words that carry meaning
+# stay, so dropping or mishearing them counts: あの ("that"), まあ ("well"),
+# そうですね, うん ("yes"), ねえ, and discourse words such as だから or ちょっと.
 # Fillers only match at the start of a word (not after kana or kanji), so
 # that んと in なんとか / ほんとう is kept.
 _JP_FILLERS = re.compile(
     r"(?<![\u3041-\u3096\u30a1-\u30fa\u30fc\u4e00-\u9fff])"
-    r"(?:えーと|ええと|えー|あのー|あの|うーん|うん|ねー|ねえ|んーと|んー|んと|まあ|そうですね)"
+    r"(?:えーと|ええと|えー|あのー|うーん|んーと|んー|んと)"
 )
 
 
