@@ -20,13 +20,17 @@ def _ja(s: str) -> str:
 @pytest.mark.parametrize(
     "spoken,written",
     [
+        # The first value is the intended text (written by the user simulator and read
+        # by the TTS), so it may use ・ although it is not heard; 、 is the usual form.
         # katakana letter names vs Latin letters in spelled codes
         ("イー・エム・ピー", "EMP"),
+        ("イー、エム、ピー", "EMP"),
         ("イー、ピー、エックス、ワイ、イー、ケー", "EPXYEK"),
         ("ワイ、ピー、さん、ジー、ブイ、キュー", "YP3GVQ"),
         ("ディーシー", "DC"),
         ("イーエム", "EM"),
         ("イー・エム・ピー、さん", "EMP3"),
+        ("イー、エム、ピー、さん", "EMP3"),
         ("社員番号はイー、エム、ピー、ゼロ、ゼロ、さん、です", "社員番号はEMP003です"),
         ("ブイピーエヌに接続できません", "VPNに接続できません"),
         # digit sequences, ゼロ / 零 / れい
@@ -34,7 +38,10 @@ def _ja(s: str) -> str:
         ("ゼロ", "0"),
         ("零", "0"),
         ("いち、に、さん", "123"),
-        ("ゼロ、れい、いち", "001"),
+        # one reading of 0 per number, as a speaker would say it
+        ("ゼロ、ゼロ、いち", "001"),
+        ("れい、れい、いち", "001"),
+        ("まる、まる、いち", "001"),
         # English digits in katakana
         ("ワン、ツー、スリー", "123"),
         ("エー、スリー", "A3"),
@@ -204,3 +211,23 @@ async def test_metric_still_counts_a_real_error():
     )
     result = await metric.compute(ctx)
     assert result.details["cer"] > 0.0
+
+
+@pytest.mark.parametrize("a,b", [("ゼロ、ゼロ、いち", "1"), ("001", "1"), ("〇九〇", "90")])
+def test_leading_zeros_are_kept(a: str, b: str):
+    # 001 and 1 are different codes; 090 is a phone prefix.
+    assert _ja(a) != _ja(b)
+
+
+@pytest.mark.parametrize(
+    "text,word",
+    [
+        ("あの人に聞きます", "あの"),
+        ("まあまあです", "まあ"),
+        ("うん、そうです", "うん"),
+        ("そうですね、大丈夫です", "そうですね"),
+    ],
+)
+def test_words_that_carry_meaning_are_kept(text: str, word: str):
+    # Only hesitation sounds are removed as fillers.
+    assert word in _ja(text)
