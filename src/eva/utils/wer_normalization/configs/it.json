@@ -457,7 +457,8 @@
     "trattino basso": "_",
     "underscore": "_",
     "chiocciola": "@",
-    "barra obliqua": "/"
+    "barra obliqua": "/",
+    "slash": "/"
   },
   "spoken_symbols_code_only": {
     "barra": "/"

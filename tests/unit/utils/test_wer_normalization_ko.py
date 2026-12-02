@@ -164,7 +164,7 @@ def test_surname_output():
         ("스물하나", "21"),
         ("열 하나", "11"),
         ("아흔아홉", "99"),
-        ("고객은 스물하나입니다", "고객은 21입니다"),
+        ("고객은 스물한 명입니다", "고객은 21명입니다"),
     ],
 )
 def test_existing_conversions_kept(text: str, expected: str):
