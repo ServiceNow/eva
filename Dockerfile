@@ -52,6 +52,17 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     curl \
     && rm -rf /var/lib/apt/lists/*
 
+# cloudflared: the Krisp managed agent calls EVA's tool gateway (localhost:8290) through a Cloudflare tunnel,
+# so the connector must run in the same container as EVA. It is only installed here, not started: the job
+# command starts it (`cloudflared tunnel run --token "$KRISP_TUNNEL_TOKEN" &`), and the token is never in the image.
+# TARGETARCH defaults to amd64 because scripts/docker_build.sh builds linux/amd64.
+ARG TARGETARCH=amd64
+ARG CLOUDFLARED_VERSION=2026.11.2
+RUN curl -fsSL -o /usr/local/bin/cloudflared \
+    "https://github.com/cloudflare/cloudflared/releases/download/${CLOUDFLARED_VERSION}/cloudflared-linux-${TARGETARCH}" \
+    && chmod +x /usr/local/bin/cloudflared \
+    && cloudflared --version
+
 # Copy uv to allow for `uv pip install --python /opt/venv/bin/python` (bare `pip install` would miss the venv).
 COPY --from=ghcr.io/astral-sh/uv:latest /uv /usr/local/bin/uv
 
