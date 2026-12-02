@@ -106,10 +106,11 @@ class LanguageConfig(BaseModel):
     # outer text normalizer uses ``remove_symbols_keep_marks`` instead of
     # ``remove_symbols_and_diacritics`` so vowel signs survive.
     preserve_combining_marks: bool = False
-    # Single-character orthographic folds applied (after NFC) right after
-    # lowercasing, to the text and to all number-word vocab. Values may be
-    # multi-character. HI: nukta -> "", chandrabindu -> anusvara;
-    # DE: ä -> ae, ö -> oe, ü -> ue, ß -> ss.
+    # Orthographic folds applied (after NFC) right after lowercasing, to the text
+    # and to all number-word vocab. A key is one character, optionally with
+    # combining marks; values may be multi-character. HI: nukta dropped on
+    # क़ ख़ ग़ ज़ फ़ (not ड़ ढ़), chandrabindu -> anusvara; DE: ä -> ae, ö -> oe,
+    # ü -> ue, ß -> ss.
     char_folds: dict[str, str] = Field(default_factory=dict)
     # Whole words replaced before ``char_folds``, for a word the folds would merge
     # with a different word. HI: ज़ी (letter Z) -> ज़ेड, so it does not fold into
@@ -138,14 +139,23 @@ class LanguageConfig(BaseModel):
 
 
 def make_char_folder(char_folds: dict[str, str]):
-    """Return a str -> str function applying NFC + ``char_folds`` (identity when empty)."""
+    """Return a str -> str function applying NFC + ``char_folds`` (identity when empty).
+
+    A key is one character, optionally followed by combining marks (ज + nukta = ज़),
+    so a fold can target one letter with a mark without touching the mark elsewhere.
+    """
     if not char_folds:
         return lambda s: s
-    for k in char_folds:
-        if len(k) != 1:
-            raise ValueError(f"char_folds keys must be single characters, got {k!r}")
-    table = str.maketrans(char_folds)
-    return lambda s: unicodedata.normalize("NFC", s).translate(table)
+    folds = {unicodedata.normalize("NFC", k): v for k, v in char_folds.items()}
+    for k in folds:
+        if not k or any(not unicodedata.combining(c) for c in k[1:]):
+            raise ValueError(f"char_folds keys must be one character plus combining marks, got {k!r}")
+    table = str.maketrans({k: v for k, v in folds.items() if len(k) == 1})
+    multi = sorted((k for k in folds if len(k) > 1), key=len, reverse=True)
+    if not multi:
+        return lambda s: unicodedata.normalize("NFC", s).translate(table)
+    multi_re = re.compile("|".join(map(re.escape, multi)))
+    return lambda s: multi_re.sub(lambda m: folds[m.group()], unicodedata.normalize("NFC", s)).translate(table)
 
 
 class GenericNumberNormalizer:
