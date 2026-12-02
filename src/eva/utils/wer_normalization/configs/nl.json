@@ -280,11 +280,14 @@
   "join_hyphenated_compounds": true,
   "spoken_symbols": {
     "koppelteken": "-",
-    "liggend streepje": "_",
+    "liggend streepje": "-",
     "laag streepje": "_",
     "underscore": "_",
     "schuine streep": "/",
-    "apenstaartje": "@"
+    "apenstaartje": "@",
+    "laag liggend streepje": "_",
+    "middenstreepje": "-",
+    "slash": "/"
   },
   "spoken_symbols_code_only": {
     "streepje": "-"
