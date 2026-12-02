@@ -275,10 +275,13 @@ When `false` (default), diacritics are stripped for comparison.
 
 ### `char_folds` `{char: str}`
 
-Single-character orthographic folds applied (after NFC) right after lowercasing,
-to the text and to all number-word vocab, so both spellings converge.
-`hi`: nukta removed (ज़→ज, precomposed क़…य़ too) and chandrabindu → anusvara
-(हाँ→हां). `de`: ä→ae, ö→oe, ü→ue, ß→ss (Krüger == Krueger).
+Orthographic folds applied (after NFC) right after lowercasing, to the text and
+to all number-word vocab, so both spellings converge. A key is one character,
+optionally followed by combining marks, so a fold can target one letter with a
+mark. `hi`: the nukta is dropped on क़ ख़ ग़ ज़ फ़ (borrowed sounds, often written
+without it: ज़रूर = जरूर), but not on ड़ ढ़, which are native sounds (सड़क ≠ सडक);
+chandrabindu → anusvara (हाँ→हां). `de`: ä→ae, ö→oe, ü→ue, ß→ss
+(Krüger == Krueger).
 
 ### `char_fold_words` `{word: str}`
 
