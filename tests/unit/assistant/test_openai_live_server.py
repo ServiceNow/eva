@@ -24,8 +24,8 @@ from eva.assistant.openai_live_server import (
     TurnEvent,
     TurnTracker,
     build_function_tools,
-    build_session_config,
     build_live_instructions,
+    build_session_config,
     drop_empty_optional_args,
     load_live_prompts,
     optional_param_names,
@@ -34,8 +34,8 @@ from eva.assistant.openai_live_server import (
 from eva.models.agents import AgentConfig, AgentTool, AgentToolParameter
 from eva.models.config import ModelConfig
 from eva.utils.audio_utils import pcm16_24k_to_mulaw_8k
-
 from eva.utils.culture import get_language_addendum
+
 REPO_ROOT = Path(__file__).resolve().parents[3]
 AIRLINE_YAML = REPO_ROOT / "configs" / "agents" / "airline_agent.yaml"
 
@@ -340,7 +340,6 @@ class TestTurnTracker:
         t.on_output_transcript(" Your flight is confirmed.", 3500)
         assert t.finalize(9000) == [TurnEvent("assistant", "Found it. Your flight is confirmed.", "3000")]
 
-
     @pytest.mark.parametrize("ack", ["確認いたします。", "確認しますね！", "よろしいですか？", "「確認します。」"])
     def test_tool_call_splits_after_cjk_sentence_end(self, ack):
         t = TurnTracker(language="ja")
@@ -383,6 +382,7 @@ class TestTurnTracker:
         ]
         t.on_output_transcript("が見つかりました。", 1300)
         assert t.finalize(9000) == [TurnEvent("assistant", "ご予約が見つかりました。", "1200")]
+
 
 class TestEmptyOptionalArgs:
     def test_optional_param_names_per_tool(self):
@@ -615,12 +615,11 @@ def _make_server(
             output_dir=tmp_path / "out",
             port=0,
             conversation_id="conv",
-        )
             language=language,
+        )
 
 
 class TestServerInit:
-    @pytest.mark.parametrize("missing", ["model", "api_key", "delegation_model"])
     def test_language_addendum_reaches_voice_and_delegation_prompts(self, tmp_path):
         addendum = get_language_addendum("ja")
         cfg = _make_server(tmp_path, language="ja")._build_session_config()
@@ -632,6 +631,7 @@ class TestServerInit:
             _write_agent_dir(tmp_path, {"frontend_instructions": "F", "backend_instructions": "B"}), "en", "auto"
         ) == ("F", "B")
 
+    @pytest.mark.parametrize("missing", ["model", "api_key", "delegation_model"])
     def test_missing_required_s2s_param_raises_value_error(self, tmp_path, missing):
         params = {k: v for k, v in S2S_PARAMS.items() if k != missing}
         with pytest.raises(ValueError, match=missing):
@@ -711,7 +711,7 @@ class TestLiveEvents:
         await srv._handle_live_event(event, MagicMock(), queue)
 
         assert len(srv.assistant_audio_buffer) == len(LOUD)
-        assert queue.qsize() == 1 and len(queue.get_nowait()) == 160
+        assert queue.qsize() == 1 and queue.get_nowait()[0] == pcm16_24k_to_mulaw_8k(LOUD)
         srv._metrics_log.write_latency.assert_called_once()
         stage, seconds, model = srv._metrics_log.write_latency.call_args.args
         assert stage == "model_response" and model == "gpt-live-1" and 0.4 < seconds < 2.0
@@ -741,7 +741,7 @@ class TestLiveEvents:
 
     @staticmethod
     def _drain(queue) -> list[bytes]:
-        return [queue.get_nowait() for _ in range(queue.qsize())]
+        return [queue.get_nowait()[0] for _ in range(queue.qsize())]
 
     N_HOLD = FORWARD_SILENCE_HOLD_MS // 20  # QUIET is 20 ms
 
@@ -752,6 +752,13 @@ class TestLiveEvents:
         await self._feed(srv, queue, [LOUD, QUIET])
         assert self._drain(queue) == [pcm16_24k_to_mulaw_8k(LOUD), pcm16_24k_to_mulaw_8k(QUIET)]
         assert len(srv.assistant_audio_buffer) == len(LOUD) + len(QUIET)  # the recording keeps every chunk
+
+    async def test_queued_chunks_carry_per_chunk_loudness(self, tmp_path):
+        """A delta judged loud overall still marks its quiet 20 ms chunks quiet, so they count as speech tail."""
+        srv = _make_server(tmp_path)
+        queue: asyncio.Queue[tuple[bytes, bool]] = asyncio.Queue()
+        await self._feed(srv, queue, [LOUD + QUIET, QUIET])
+        assert [loud for _, loud in (queue.get_nowait() for _ in range(queue.qsize()))] == [True, False, False]
 
     async def test_silence_beyond_the_hold_is_not_forwarded(self, tmp_path):
         """The simulator times agent audio by chunk arrival, so only FORWARD_SILENCE_HOLD_MS of silence may follow speech."""

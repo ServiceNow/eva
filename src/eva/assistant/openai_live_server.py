@@ -26,6 +26,7 @@ from openai import AsyncOpenAI
 from eva.assistant.base_server import AbstractAssistantServer
 from eva.assistant.openai_realtime_server import MULAW_CHUNK_DURATION_S, MULAW_CHUNK_SIZE, USER_ACTIVE_GUARD_S
 from eva.assistant.pipeline.observers import FrameworkLogWriter, MetricsLogWriter
+from eva.assistant.speech_tail import SpeechTailRecorder
 from eva.models.agents import AgentConfig
 from eva.utils.audio_utils import (
     create_twilio_media_message,
@@ -34,8 +35,8 @@ from eva.utils.audio_utils import (
     pcm16_24k_to_mulaw_8k,
     sync_buffer_to_position,
 )
-from eva.utils.logging import get_logger
 from eva.utils.culture import get_language_addendum
+from eva.utils.logging import get_logger
 
 logger = get_logger(__name__)
 
@@ -90,7 +91,6 @@ def load_live_prompts(agent_config_path: str | Path) -> tuple[str, str]:
     return prompts[0], prompts[1]
 
 
-def build_function_tools(agent: AgentConfig) -> list[dict]:
 def build_live_instructions(agent_config_path: str | Path, language: str, backchanneling: str) -> tuple[str, str]:
     """Return the (frontend, backend) instructions GPT-Live receives, without the date prefix.
 
@@ -105,6 +105,19 @@ def build_live_instructions(agent_config_path: str | Path, language: str, backch
         frontend = f"{frontend.rstrip()}\n\n{addendum}"
         backend = f"{backend.rstrip()}\n\n{addendum}"
     return frontend, backend
+
+
+def format_live_instructions_for_judge(frontend: str, backend: str) -> str:
+    """Combine the two Live prompts into one agent-instructions text for judge metrics."""
+    return (
+        "## Voice model instructions (speaks with the user and decides when to delegate)\n"
+        f"{frontend.strip()}\n\n"
+        "## Delegation model instructions (backend model that picks and calls tools; the voice model speaks its result)\n"
+        f"{backend.strip()}"
+    )
+
+
+def build_function_tools(agent: AgentConfig) -> list[dict]:
     """Convert agent tools to the flat function-tool format used in ``delegation.responses.tools``."""
     return [
         {
@@ -192,8 +205,14 @@ USER_MERGE_WINDOW_MS = 2000  # a transcript-less speech start older than this is
 # bridge short pauses inside speech (the simulator ends a span after 200 ms without chunks, so pauses up to about
 # 0.4 s stay one span), little enough to keep the counted tail short. Measured in audio, not wall clock, because
 # Live can deliver audio faster than real time. Transcript deltas do not extend it (they trail the audio).
+# The forwarded tail after the last loud 20 ms chunk is logged (SpeechTailRecorder) and taken off audio_end in
+# the metrics, so it does not count as speech there.
 FORWARD_SILENCE_HOLD_MS = 200
 _FORWARD_SILENCE_HOLD_BYTES = LIVE_SAMPLE_RATE * 2 * FORWARD_SILENCE_HOLD_MS // 1000  # PCM16 mono
+_PCM_BYTES_PER_MULAW_BYTE = LIVE_SAMPLE_RATE // 8000 * 2  # one 8 kHz mulaw byte spans this much 24 kHz PCM16
+
+# Output queue items: (mulaw chunk, whether that 20 ms chunk is loud).
+_OutputQueue = asyncio.Queue[tuple[bytes, bool]]
 
 # Live's output is clocked by the input audio it receives, and the user simulator sends nothing until the
 # assistant has spoken, so we fill idle input with silence (guard value is a guess; tune after a real run).
@@ -573,6 +592,7 @@ class OpenAILiveAssistantServer(AbstractAssistantServer):
         self._last_user_audio_mono: float = 0.0
         # Output gate (see FORWARD_SILENCE_HOLD_MS): quiet PCM bytes still allowed out since the last loud chunk.
         self._quiet_bytes_left = 0
+        self._speech_tail = SpeechTailRecorder(None)
         self._input_meter = LiveInputMeter()
 
     def _build_session_config(self) -> dict[str, Any]:
@@ -683,6 +703,7 @@ class OpenAILiveAssistantServer(AbstractAssistantServer):
         self._stream_sid = self.conversation_id
         self._user_speaking = False
         self._quiet_bytes_left = 0
+        self._speech_tail = SpeechTailRecorder(self._fw_log)
         self._input_meter = LiveInputMeter()
 
         client = AsyncOpenAI(api_key=self.pipeline_config.s2s_params["api_key"])
@@ -692,7 +713,7 @@ class OpenAILiveAssistantServer(AbstractAssistantServer):
             async with client.live.connect() as conn:
                 await self._open_session(conn)
 
-                audio_output_queue: asyncio.Queue[bytes] = asyncio.Queue()
+                audio_output_queue: _OutputQueue = asyncio.Queue()
                 # Set when the greeting fails (session never started), so the whole session ends visibly.
                 abort = asyncio.Event()
                 tasks = [
@@ -790,13 +811,13 @@ class OpenAILiveAssistantServer(AbstractAssistantServer):
 
     # ── Audio output pacer (Live -> Twilio WS at real-time rate) ──────
 
-    async def _pace_audio_output(self, websocket: WebSocket, audio_output_queue: asyncio.Queue[bytes]) -> None:
+    async def _pace_audio_output(self, websocket: WebSocket, audio_output_queue: _OutputQueue) -> None:
         """Drain audio_output_queue and forward chunks at real-time rate."""
         next_send_time = time.monotonic()
         try:
             while True:
                 try:
-                    chunk = await asyncio.wait_for(audio_output_queue.get(), timeout=1.0)
+                    chunk, loud = await asyncio.wait_for(audio_output_queue.get(), timeout=1.0)
                 except TimeoutError:
                     continue
 
@@ -806,6 +827,7 @@ class OpenAILiveAssistantServer(AbstractAssistantServer):
                 except Exception as e:
                     logger.error(f"Error sending audio to Twilio WS: {e}")
                     return
+                self._speech_tail.on_chunk_sent(loud, _now_ms())
 
                 now = time.monotonic()
                 if next_send_time <= now:
@@ -816,6 +838,8 @@ class OpenAILiveAssistantServer(AbstractAssistantServer):
                     await asyncio.sleep(sleep_duration)
         except asyncio.CancelledError:
             pass
+        finally:
+            self._speech_tail.flush()
 
     # ── User audio forwarding (Twilio WS -> Live) ─────────────────────
 
@@ -882,7 +906,7 @@ class OpenAILiveAssistantServer(AbstractAssistantServer):
 
     # ── Live event processing ─────────────────────────────────────────
 
-    async def _process_live_events(self, conn: Any, audio_output_queue: asyncio.Queue[bytes]) -> None:
+    async def _process_live_events(self, conn: Any, audio_output_queue: _OutputQueue) -> None:
         """Process events from the Live connection."""
         try:
             async for event in conn:
@@ -895,7 +919,7 @@ class OpenAILiveAssistantServer(AbstractAssistantServer):
         except Exception as e:
             logger.error(f"Error in Live event loop: {e}", exc_info=True)
 
-    async def _handle_live_event(self, event: Any, conn: Any, audio_output_queue: asyncio.Queue[bytes]) -> None:
+    async def _handle_live_event(self, event: Any, conn: Any, audio_output_queue: _OutputQueue) -> None:
         """Dispatch a single Live server event."""
         event_type = getattr(event, "type", "")
 
@@ -948,7 +972,7 @@ class OpenAILiveAssistantServer(AbstractAssistantServer):
             case _:
                 logger.debug(f"Unhandled {self._service_name} event: {event_type}")
 
-    async def _on_audio_delta(self, event: Any, audio_output_queue: asyncio.Queue[bytes]) -> None:
+    async def _on_audio_delta(self, event: Any, audio_output_queue: _OutputQueue) -> None:
         """Handle an output audio chunk: record it, measure latency, and queue it for Twilio.
 
         Live streams audio continuously (silence when idle), so every chunk is recorded, but only speech is
@@ -982,7 +1006,12 @@ class OpenAILiveAssistantServer(AbstractAssistantServer):
         try:
             mulaw_bytes = pcm16_24k_to_mulaw_8k(to_send)
             for offset in range(0, len(mulaw_bytes), MULAW_CHUNK_SIZE):
-                await audio_output_queue.put(mulaw_bytes[offset : offset + MULAW_CHUNK_SIZE])
+                # Loudness per 20 ms chunk (finer than the gate's per-delta call) times the speech tail.
+                pcm_slice = to_send[
+                    offset * _PCM_BYTES_PER_MULAW_BYTE : (offset + MULAW_CHUNK_SIZE) * _PCM_BYTES_PER_MULAW_BYTE
+                ]
+                chunk_loud = loud and _rms(pcm_slice) >= LOUD_RMS_THRESHOLD
+                await audio_output_queue.put((mulaw_bytes[offset : offset + MULAW_CHUNK_SIZE], chunk_loud))
         except Exception as e:
             logger.error(f"Error converting audio for output queue: {e}")
 
@@ -1010,6 +1039,8 @@ class OpenAILiveAssistantServer(AbstractAssistantServer):
                     self._fw_log.turn_start(timestamp_ms=int(turn.timestamp_ms))
                 self.audit_log.append_user_input(turn.text, timestamp_ms=turn.timestamp_ms)
             else:
+                # Live's output transcript is the model's own text for audio it generated, and every generated
+                # chunk is played (nothing is dropped on barge-in), so it is what the caller heard.
                 self.audit_log.append_assistant_output(turn.text, timestamp_ms=turn.timestamp_ms)
                 if self._fw_log:
                     self._fw_log.llm_response(turn.text)

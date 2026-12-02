@@ -5,6 +5,8 @@ from collections import Counter
 from dataclasses import dataclass, field
 from pathlib import Path
 
+from eva.assistant.speech_tail import SPEECH_TAIL_EVENT
+from eva.metrics.backchannels import agent_utterances, classify_backchannel_turns, drop_backchannel_entries
 from eva.models.config import PipelineType
 from eva.models.results import ConversationResult
 from eva.utils.conversation_checks import LLM_GENERIC_ERROR_MESSAGE as GENERIC_ERROR
@@ -19,11 +21,16 @@ from eva.utils.log_processing import (
     filter_empty_responses,
     get_entry_for_audit_log,
     group_consecutive_turns,
+    strip_labels,
     truncate_to_spoken,
 )
 from eva.utils.logging import get_logger
 
 logger = get_logger(__name__)
+
+# A backend's speech-tail entry and the simulator's assistant audio_end it corrects are both stamped at the last
+# forwarded chunk (send vs. arrival), so they are paired only when this close.
+_SPEECH_TAIL_MATCH_MS = 100
 
 _LEGACY_PROCESSOR_ROLE = {
     "elevenlabs_user": "simulated_user",
@@ -74,6 +81,40 @@ def _normalize_event_for_processor(event: dict) -> dict:
     if role in _LEGACY_PROCESSOR_ROLE:
         normalized["user"] = _LEGACY_PROCESSOR_ROLE[role]
     return normalized
+
+
+def _apply_speech_tails(history: list[dict], framework_logs_path: str) -> None:
+    """Move assistant audio_end events back by the quiet tail the backend reported forwarding after the speech.
+
+    Backends that forward quiet audio after speech log one ``SPEECH_TAIL_EVENT`` per span (see
+    ``eva.assistant.speech_tail``); the simulator counts that audio as speech. Each entry corrects the nearest
+    unclaimed simulator ``audio_end(assistant)`` within ``_SPEECH_TAIL_MATCH_MS``. Runs without such entries are
+    left unchanged.
+    """
+    if not Path(framework_logs_path).exists():
+        return
+    tails = []
+    with open(framework_logs_path) as f:
+        for line in f:
+            entry = json.loads(line)
+            if entry.get("type") == SPEECH_TAIL_EVENT:
+                tails.append((int(entry["timestamp"]), int(entry["data"]["tail_ms"])))
+    if not tails:
+        return
+
+    ends = [
+        e
+        for e in history
+        if e["source"] == "user_simulator" and e["event_type"] == "audio_end" and e["data"].get("user") == "assistant"
+    ]
+    for tail_ts, tail_ms in tails:
+        candidates = [e for e in ends if abs(e["timestamp_ms"] - tail_ts) <= _SPEECH_TAIL_MATCH_MS]
+        if not candidates:
+            continue
+        end = min(candidates, key=lambda e: abs(e["timestamp_ms"] - tail_ts))
+        ends.remove(end)
+        end["timestamp_ms"] -= tail_ms
+        end["data"]["speech_tail_ms"] = tail_ms
 
 
 def _resolve_path(stored: str | None, output_dir: Path) -> str | None:
@@ -137,10 +178,10 @@ class _TurnExtractionState:
     last_user_audio_turn: int = 0
     # S2S only: speech-start evidence since the last assistant_speech transcript, used to order the transcript
     # against tool calls (it arrives >1s after the audio ends, so its own timestamp can't). (turn, timestamp_ms)
-    # of each assistant audio_start, and timestamp_ms of each audit_log/assistant entry (one per model response,
-    # logged as its speech begins — this also catches responses queued into one continuous audio segment).
+    # of each assistant audio_start, and (timestamp_ms, text) of each audit_log/assistant entry (one per model
+    # response, logged as its speech begins — this also catches responses queued into one continuous audio segment).
     assistant_audio_starts_since_speech: list[tuple[int, int]] = field(default_factory=list)
-    assistant_text_ms_since_speech: list[int] = field(default_factory=list)
+    assistant_text_ms_since_speech: list[tuple[int, str]] = field(default_factory=list)
     # True when assistant audio started after user audio ended, meaning any subsequent user_speech (while
     # user_audio_open is False) belongs to a new speaking session and should be buffered until the next
     # audio_start(simulated_user) sets the correct turn.
@@ -301,7 +342,7 @@ def _handle_audit_log_event(
 
     elif event["event_type"] == "assistant":
         if pipeline_type == PipelineType.S2S:
-            state.assistant_text_ms_since_speech.append(event["timestamp_ms"])
+            state.assistant_text_ms_since_speech.append((event["timestamp_ms"], str(event["data"] or "")))
             return
         turn = state.turn_num
         content = event["data"]
@@ -495,15 +536,37 @@ def _handle_audio_end(event: dict, state: "_TurnExtractionState") -> None:
 # An audit_log/assistant entry is logged up to ~250ms before its audio starts. Entries this close to the start of
 # a still-playing segment belong to that segment, not to the transcript that just arrived.
 _OPEN_SEGMENT_TEXT_MARGIN_MS = 500
+# Without a preceding assistant audio_end to bound it, how far before its simulator audio_start an audit/assistant
+# entry may be logged and still count as the start of that segment's speech.
+_MAX_SPEECH_LOG_LEAD_MS = 2000
+# Share of an audit/assistant entry's words that must appear in a simulator transcript for the entry to count as
+# speech that transcript covers.
+_TEXT_MATCH_MIN_OVERLAP = 0.5
+_TEXT_MATCH_STRIP = ".,!?;:'\"()-—…।॥？！。，、"
 
 
-def _consume_assistant_speech_start(state: "_TurnExtractionState", turn: int) -> int | None:
+def _words(text: str) -> set[str]:
+    # Whitespace split, not \w: \w drops the combining vowel signs of Indic scripts.
+    return {w for w in (t.strip(_TEXT_MATCH_STRIP) for t in text.lower().split()) if w}
+
+
+def _text_overlap(entry_text: str, transcript_words: set[str]) -> float:
+    words = _words(entry_text)
+    return len(words & transcript_words) / len(words) if words else 0.0
+
+
+def _consume_assistant_speech_start(state: "_TurnExtractionState", turn: int, transcript: str = "") -> int | None:
     """Return when the latest speech covered by an arriving assistant transcript began, and reset the tracking.
 
     Used to order S2S transcripts against tool calls: a tool call after this point came after all of the
     transcript's speech. The latest start (not the first) is used, so a transcript that also covers speech after a
     tool call (e.g. "Let me check. I found your reservation.") stays after that tool call. Returns None when no
     audio of ``turn`` is covered.
+
+    When some candidate audit entries share words with ``transcript``, only those are used: an entry for the next
+    response can be logged before this transcript arrives (GPT-Live logs it at the first audio delta, while the
+    previous response is still playing), and it would otherwise move this speech past a tool call it preceded.
+    Unmatched entries logged after the latest match are kept for the next transcript.
     """
     starts = state.assistant_audio_starts_since_speech
     texts = state.assistant_text_ms_since_speech
@@ -514,16 +577,38 @@ def _consume_assistant_speech_start(state: "_TurnExtractionState", turn: int) ->
         carry = [starts[-1]]
         cutoff_ms = starts[-1][1] - _OPEN_SEGMENT_TEXT_MARGIN_MS
         starts = starts[:-1]
+
+    # Audit entries are logged when speech begins at the assistant, which can be well ahead of when the user
+    # simulator hears it (network, output pacing, VAD onset; e.g. GPT-Live). So entries are also attributed by segment
+    # ends, not only by a fixed margin around the simulator's audio_start: an entry logged after the assistant audio
+    # that preceded the first covered segment can mark that segment's speech, and while a later segment is still
+    # playing, an entry logged after the last covered segment ended belongs to the playing segment.
+    assistant_ends_ms = sorted(
+        round(s * 1000) for (role, _), ends in state.audio_ends.items() if role == "assistant" for s in ends
+    )
+    if carry and starts:
+        last_end = next((e for e in assistant_ends_ms if e >= starts[-1][1]), None)
+        if last_end is not None and last_end < carry[0][1]:
+            cutoff_ms = min(cutoff_ms, last_end + 1)
     state.assistant_audio_starts_since_speech = carry
-    state.assistant_text_ms_since_speech = [ms for ms in texts if ms >= cutoff_ms]
+    state.assistant_text_ms_since_speech = [(ms, text) for ms, text in texts if ms >= cutoff_ms]
 
     covered_starts = [ms for t, ms in starts if t == turn]
     if not covered_starts:
         return None
+    prev_end = max((e for e in assistant_ends_ms if e <= covered_starts[0]), default=None)
+    lower_ms = prev_end if prev_end is not None else covered_starts[0] - _MAX_SPEECH_LOG_LEAD_MS
     # One response can play as several audio segments (a pause mid-sentence), so audit entries — one per model
     # response — mark new speech better than segment starts do. Fall back to the latest segment start.
-    covered_texts = [ms for ms in texts if covered_starts[0] - _OPEN_SEGMENT_TEXT_MARGIN_MS <= ms < cutoff_ms]
-    return max(covered_texts) if covered_texts else covered_starts[-1]
+    covered_texts = [(ms, text) for ms, text in texts if lower_ms <= ms < cutoff_ms]
+    transcript_words = _words(transcript)
+    matched = [ms for ms, text in covered_texts if _text_overlap(text, transcript_words) >= _TEXT_MATCH_MIN_OVERLAP]
+    if matched:
+        latest = max(matched)
+        unheard = [(ms, text) for ms, text in covered_texts if ms > latest and ms not in matched]
+        state.assistant_text_ms_since_speech = sorted(set(state.assistant_text_ms_since_speech) | set(unheard))
+        return latest
+    return max(ms for ms, _ in covered_texts) if covered_texts else covered_starts[-1]
 
 
 def _handle_user_simulator_event(
@@ -551,7 +636,7 @@ def _handle_user_simulator_event(
         append_turn_text(context.transcribed_assistant_turns, turn, text, sep)
         # For S2S, assistant trace entries come from the user simulator (audit log assistant entries are skipped)
         if pipeline_type == PipelineType.S2S:
-            speech_start_ms = _consume_assistant_speech_start(state, turn)
+            speech_start_ms = _consume_assistant_speech_start(state, turn, event["data"]["data"]["text"])
             entry = {
                 "role": "assistant",
                 "content": text,
@@ -611,6 +696,52 @@ def _pair_audio_segments(state: "_TurnExtractionState", context: "_ProcessorCont
                 segments.append((s, state.session_end_ts))
         if segments:
             getattr(context, AUDIO_ATTR[role])[turn_idx] = segments
+
+
+# Audio-to-trace matching for backchannels. A cascade audit_log/assistant entry is logged up to ~250ms
+# before its audio starts; a simulator transcript of S2S assistant audio arrives after the audio ends.
+_BACKCHANNEL_CASCADE_LEAD_S = 0.5
+_BACKCHANNEL_S2S_LAG_S = 0.1
+# A backchannel lasts at most 1.5s, so its transcript is a few words. A longer matched entry also holds
+# other speech and is kept.
+_BACKCHANNEL_MAX_WORDS_PER_UTTERANCE = 4
+
+
+def _mark_backchannel_entries(conversation_trace: list[dict], context: "_ProcessorContext") -> None:
+    """Classify agent backchannels from audio timestamps and tag their trace entries ``backchannel: True``.
+
+    Sets ``context.backchannel_segments`` / ``context.backchannel_turns`` (see
+    ``classify_backchannel_turns``). Each audio utterance of a turn is matched to the assistant trace
+    entry that holds its text — by entry timestamp, which leads the audio for intended text and trails
+    it for S2S simulator transcripts. An entry is tagged when every utterance matched to it is a backchannel.
+    Must run before ``group_consecutive_turns`` so a backchannel is never merged into the reply.
+    """
+    context.backchannel_segments, context.backchannel_turns = classify_backchannel_turns(
+        context.audio_timestamps_user_turns, context.audio_timestamps_assistant_turns
+    )
+    trails_audio = context.pipeline_type == PipelineType.S2S
+    for turn_id, backchannels in context.backchannel_segments.items():
+        entries = [e for e in conversation_trace if e.get("role") == "assistant" and e.get("turn_id") == turn_id]
+        if not entries:
+            continue
+        times = [e.get("timestamp", 0) / 1000 for e in entries]
+        covered: dict[int, list[tuple[float, float]]] = {}
+        for segs in agent_utterances(context.audio_timestamps_assistant_turns.get(turn_id)):
+            start, end = segs[0][0], max(e for _, e in segs)
+            if trails_audio:
+                idx = next((i for i, t in enumerate(times) if t >= end - _BACKCHANNEL_S2S_LAG_S), len(entries) - 1)
+            else:
+                idx = max((i for i, t in enumerate(times) if t - _BACKCHANNEL_CASCADE_LEAD_S <= start), default=0)
+            covered.setdefault(idx, []).append((start, end))
+        for idx, utterances in covered.items():
+            words = len(strip_labels(entries[idx].get("content") or "").split())
+            if all(u in backchannels for u in utterances) and words <= _BACKCHANNEL_MAX_WORDS_PER_UTTERANCE * len(
+                utterances
+            ):
+                entries[idx]["backchannel"] = True
+    tagged = sorted({e["turn_id"] for e in conversation_trace if e.get("backchannel")})
+    if tagged:
+        logger.info(f"Record {context.record_id}: Dropping agent backchannels from the trace at turns {tagged}")
 
 
 def _validate_conversation_trace(
@@ -693,10 +824,24 @@ def _fix_interruption_labels(context: "_ProcessorContext", state: "_TurnExtracti
     for entry in context.conversation_trace:
         entry.pop("interrupted", None)
 
-    # Fix [assistant interrupts] labels
-    labeled_asst_turns: set[int] = set()
+    # A turn whose only overlaps were agent backchannels was not an interruption: the reply carries no
+    # [assistant interrupts] label, and the user was not cut off. Only applies where the backchannel's
+    # own trace entry was found (and is dropped later).
+    hidden_turns = {e.get("turn_id") for e in context.conversation_trace if e.get("backchannel")}
+    relabel_turns = context.backchannel_turns & hidden_turns
     for entry in context.conversation_trace:
-        if entry.get("role") != "assistant":
+        if entry.get("turn_id") not in relabel_turns or entry.get("backchannel"):
+            continue
+        if entry.get("role") == "assistant" and entry["content"].startswith(AnnotationLabel.ASSISTANT_INTERRUPTS):
+            entry["content"] = entry["content"][len(AnnotationLabel.ASSISTANT_INTERRUPTS) :].lstrip()
+        elif entry.get("role") == "user" and entry["content"].endswith(AnnotationLabel.CUT_OFF_BY_ASSISTANT):
+            entry["content"] = entry["content"][: -len(AnnotationLabel.CUT_OFF_BY_ASSISTANT)].rstrip()
+
+    # Fix [assistant interrupts] labels. Backchannel entries are dropped afterwards, so the label goes on the
+    # first other assistant entry of the turn.
+    labeled_asst_turns: set[int] = set(relabel_turns)
+    for entry in context.conversation_trace:
+        if entry.get("role") != "assistant" or entry.get("backchannel"):
             continue
         tid = entry.get("turn_id")
         if tid not in state.assistant_interrupted_turns or tid in labeled_asst_turns:
@@ -709,6 +854,8 @@ def _fix_interruption_labels(context: "_ProcessorContext", state: "_TurnExtracti
     # (audio_start arrives before audit_log/user). Only add the label when no user entry at the interrupted
     # turn already carries it — avoids mislabeling the first entry in no-advance (rollback) cases where
     # the original speech precedes the interrupting speech at the same turn.
+    # TODO: a user entry can still end up with a doubled "[user interrupts] [user interrupts]" prefix
+    # (seen on a GPT-Live record, turn 2, after the agent was interrupted at turn 1). Not yet traced.
     for tid in state.user_interrupted_turns:
         user_entries = [e for e in context.conversation_trace if e.get("role") == "user" and e.get("turn_id") == tid]
         already_labeled = any(e["content"].startswith(AnnotationLabel.USER_INTERRUPTS) for e in user_entries)
@@ -868,6 +1015,10 @@ class _ProcessorContext:
         # Interruption data
         self.assistant_interrupted_turns: set[int] = set()
         self.user_interrupted_turns: set[int] = set()
+        # Agent backchannels (see eva.metrics.backchannels.classify_backchannel_turns): the (start, end)
+        # of each backchannel utterance per turn, and the turns whose overlaps were all backchannels.
+        self.backchannel_segments: dict[int, list[tuple[float, float]]] = {}
+        self.backchannel_turns: set[int] = set()
 
         # Turn ids where no real user speech arrived within EVA_TURN_END_FALLBACK_TIME and the
         # assistant was nudged to retry instead. No real transcript/audio exists for these turns.
@@ -1085,6 +1236,8 @@ class MetricsContextProcessor:
             history.extend(self._load_pipecat_logs(pipecat_path))
         if user_simulator_path:
             history.extend(self._load_user_simulator_logs(user_simulator_path))
+        if pipecat_path:
+            _apply_speech_tails(history, pipecat_path)
 
         history.sort(key=lambda e: e["timestamp_ms"])
         context.history = history
@@ -1134,8 +1287,12 @@ class MetricsContextProcessor:
             validated_trace = _order_s2s_speech_before_tools(conversation_trace)
         else:
             validated_trace = _validate_conversation_trace(conversation_trace, context)
+        _mark_backchannel_entries(validated_trace, context)
         context.conversation_trace = group_consecutive_turns(validated_trace)
         _fix_interruption_labels(context, state)
+        # Backchannels are invisible to metric code past this point; turn_taking reads them from
+        # backchannel_segments / backchannel_turns. Per-turn text dicts keep them: they are compared to audio.
+        context.conversation_trace = drop_backchannel_entries(context.conversation_trace)
         _finalize_extraction(context, state, conversation_trace)
 
     @staticmethod

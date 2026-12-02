@@ -92,8 +92,8 @@
   "TurnTakingMetric": {
     "name": "turn_taking",
     "prompt_hash": null,
-    "source_hash": "2ae310a7fd51",
-    "version": "v0.3"
+    "source_hash": "bbef6a602707",
+    "version": "v0.4"
   },
   "UserBehavioralFidelityMetric": {
     "name": "user_behavioral_fidelity",

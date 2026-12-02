@@ -61,6 +61,13 @@ import statistics
 from pathlib import Path
 from typing import Any
 
+from eva.metrics.backchannels import (
+    BACKCHANNEL_MAX_MS,
+    BACKCHANNEL_MERGE_GAP_MS,
+    BACKCHANNEL_USER_CONTINUES_MS,
+    classify_overlapping_utterances,
+    response_after_user_ms,
+)
 from eva.metrics.base import CodeMetric, MetricContext
 from eva.metrics.processor import is_agent_timeout_on_user_turn
 from eva.metrics.registry import register_metric
@@ -76,7 +83,7 @@ class TurnTakingMetric(CodeMetric):
     description = "Turn-taking evaluation based on per-turn latency and interruption behavior"
     category = "experience"
     pass_at_k_threshold = 0.8
-    version = "v0.3"
+    version = "v0.4"
 
     # --- Latency curve (piecewise linear). 0 outside [LATENCY_HARD_EARLY_MS, LATENCY_HARD_LATE_MS]. ---
     # Ramp up 0 → 1 from LATENCY_HARD_EARLY_MS to LATENCY_SWEET_SPOT_LOW_MS.
@@ -109,9 +116,10 @@ class TurnTakingMetric(CodeMetric):
     # --- Backchannels. An agent utterance that overlaps the user is a backchannel when it is short
     # and the user keeps talking after it (the agent did not take the turn). An agent-interrupt turn
     # whose overlaps are all backchannels is scored on the agent's response latency alone. ---
-    BACKCHANNEL_MAX_MS: float = 1500
-    BACKCHANNEL_MERGE_GAP_MS: float = 300  # agent fragments closer than this form one utterance
-    BACKCHANNEL_USER_CONTINUES_MS: float = 200  # user keeps talking at least this long after it
+    # Thresholds live in eva.metrics.backchannels, shared with the postprocessor.
+    BACKCHANNEL_MAX_MS: float = BACKCHANNEL_MAX_MS
+    BACKCHANNEL_MERGE_GAP_MS: float = BACKCHANNEL_MERGE_GAP_MS
+    BACKCHANNEL_USER_CONTINUES_MS: float = BACKCHANNEL_USER_CONTINUES_MS
     # A backchannel still playing when the user stops ("late") costs less than a barge-in, whose
     # best case is AGENT_INTERRUPT_MAX_SCORE: the turn scores min(this, response latency score).
     LATE_BACKCHANNEL_MAX_SCORE: float = 0.75
@@ -199,54 +207,23 @@ class TurnTakingMetric(CodeMetric):
         return total_overlap_s * 1000
 
     @classmethod
-    def _agent_utterances(cls, context: MetricContext, turn_id: int) -> list[list[tuple[float, float]]]:
-        """Group the turn's agent segments into utterances (gaps of at most BACKCHANNEL_MERGE_GAP_MS)."""
-        utterances: list[list[tuple[float, float]]] = []
-        for seg in sorted(context.audio_timestamps_assistant_turns.get(turn_id) or []):
-            if utterances and (seg[0] - max(e for _, e in utterances[-1])) * 1000 <= cls.BACKCHANNEL_MERGE_GAP_MS:
-                utterances[-1].append(seg)
-            else:
-                utterances.append([seg])
-        return utterances
-
-    @classmethod
     def _classify_overlapping_utterances(cls, context: MetricContext, turn_id: int) -> list[tuple[str, int]]:
         """Classify each agent utterance that overlaps the user's speech in this turn.
 
-        Returns one ``(kind, n_segments)`` per overlapping utterance, where ``n_segments`` is how
-        many of its raw agent segments overlap the user, and ``kind`` is:
-          - "backchannel": lasts at most BACKCHANNEL_MAX_MS and ends at least
-            BACKCHANNEL_USER_CONTINUES_MS before the user segment it overlaps most ends;
-          - "late_backchannel": just as short, but still playing when that user segment ends
-            (or ending less than BACKCHANNEL_USER_CONTINUES_MS before it);
-          - "interruption": longer than BACKCHANNEL_MAX_MS.
+        Returns one ``(kind, n_segments)`` per overlapping utterance; see
+        ``eva.metrics.backchannels.classify_overlapping_utterances`` (shared with the postprocessor,
+        which uses it to hide backchannels from the LLM judges).
         """
-        u_segs = context.audio_timestamps_user_turns.get(turn_id)
-        if not u_segs:
-            return []
-
-        def overlaps(a_start: float, a_end: float) -> list[tuple[float, float]]:
-            return [
-                (min(u_end, a_end) - max(u_start, a_start), u_end)
-                for u_start, u_end in u_segs
-                if min(u_end, a_end) - max(u_start, a_start) > 0.001
-            ]
-
-        result: list[tuple[str, int]] = []
-        for segs in cls._agent_utterances(context, turn_id):
-            a_start, a_end = segs[0][0], max(e for _, e in segs)
-            utterance_overlaps = overlaps(a_start, a_end)
-            if not utterance_overlaps:
-                continue
-            _, user_end = max(utterance_overlaps)
-            if (a_end - a_start) * 1000 > cls.BACKCHANNEL_MAX_MS:
-                kind = "interruption"
-            elif (user_end - a_end) * 1000 < cls.BACKCHANNEL_USER_CONTINUES_MS:
-                kind = "late_backchannel"
-            else:
-                kind = "backchannel"
-            result.append((kind, sum(1 for s, e in segs if overlaps(s, e))))
-        return result
+        return [
+            (u.kind, u.n_overlap_segments)
+            for u in classify_overlapping_utterances(
+                context.audio_timestamps_user_turns.get(turn_id),
+                context.audio_timestamps_assistant_turns.get(turn_id),
+                max_ms=cls.BACKCHANNEL_MAX_MS,
+                merge_gap_ms=cls.BACKCHANNEL_MERGE_GAP_MS,
+                user_continues_ms=cls.BACKCHANNEL_USER_CONTINUES_MS,
+            )
+        ]
 
     @classmethod
     def _compute_response_after_backchannels_ms(cls, context: MetricContext, turn_id: int) -> float | None:
@@ -256,12 +233,11 @@ class TurnTakingMetric(CodeMetric):
         ``_compute_post_interrupt_latency_ms`` it skips a late backchannel still playing when the
         user stops, so the agent's actual reply is timed. None when the agent does not speak again.
         """
-        u_segs = context.audio_timestamps_user_turns.get(turn_id)
-        if not u_segs:
-            return None
-        user_last_end = u_segs[-1][1]
-        starts = [segs[0][0] for segs in cls._agent_utterances(context, turn_id) if segs[0][0] > user_last_end]
-        return (min(starts) - user_last_end) * 1000 if starts else None
+        return response_after_user_ms(
+            context.audio_timestamps_user_turns.get(turn_id),
+            context.audio_timestamps_assistant_turns.get(turn_id),
+            cls.BACKCHANNEL_MERGE_GAP_MS,
+        )
 
     @staticmethod
     def _compute_post_interrupt_latency_ms(context: MetricContext, turn_id: int) -> float | None:
