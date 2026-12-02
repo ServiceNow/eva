@@ -43,6 +43,13 @@ def test_chandrabindu_matches_anusvara(a, b):
     same(a, b)
 
 
+def test_chandrabindu_fold_merges_rare_minimal_pairs():
+    # Known trade-off: हँस ("to laugh") and हंस ("swan") differ only by chandrabindu vs
+    # anusvara, so the fold makes them equal. Kept because हाँ / हां spelling differences
+    # are far more common.
+    same("हँस", "हंस")
+
+
 def test_hyphenated_compound_matches_closed_compound():
     same("ई-मेल", "ईमेल")
 
