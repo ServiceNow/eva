@@ -47,7 +47,7 @@ def test_acronym_compounds_keep_the_boundary():
         ("A B C Bindestrich eins zwei drei", "ABC-123"),
         ("P R V Bindestrich S U R G Bindestrich 004", "PRV-SURG-004"),
         ("Ich brauche read Unterstrich only Zugriff", "Ich brauche read_only Zugriff"),
-        ("Ich brauche read underscore only Zugriff", "Ich brauche Read only Zugriff"),
+        ("Ich brauche read underscore only Zugriff", "Ich brauche read_only Zugriff"),
         ("A B C Strich X Y Z", "ABC-XYZ"),
     ],
 )
