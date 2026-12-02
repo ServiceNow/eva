@@ -230,6 +230,8 @@ INPUT_RATE_LOG_INTERVAL_S = 5.0  # how often to log what we sent Live
 
 _MAX_LATENCY_MS = 30_000
 _INTERRUPTED_SUFFIX = " [interrupted]"
+# TODO: move these per-language punctuation tables into the culture data (scripts/add_culture_data.py) so a new
+# language gets its sentence-end marks there instead of here.
 # Sentence-final punctuation by base language code. Non-Latin languages keep the ASCII marks, which the model
 # still writes after English words and in mixed text.
 _DEFAULT_SENTENCE_END = (".", "?", "!", "…")
