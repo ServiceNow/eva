@@ -15,8 +15,13 @@ def same(a: str, b: str) -> None:
     [
         ("A B C guion uno dos tres", "ABC-123"),
         ("A B C guión uno dos tres", "ABC-123"),
-        ("A B C barra 1 2 3", "A B C/1 2 3"),
+        ("A B C barra uno dos tres", "ABC/123"),
         ("A B C diagonal uno dos tres", "ABC/123"),
+        pytest.param(
+            "A B C diagonal 1 2 3",
+            "ABC/123",
+            marks=pytest.mark.xfail(reason="spaced digits are not joined: 1 2 3 vs 123", strict=True),
+        ),
     ],
 )
 def test_spoken_symbol_matches_written_symbol(spoken, written):
