@@ -234,3 +234,22 @@ def test_loanwords_latin_and_hangul_equivalent(a: str, b: str):
 def test_loanword_inside_a_longer_word_unchanged(text: str, expected: str):
     # Only whole words, or a word followed by a particle, are mapped.
     assert _ko(text) == expected
+
+
+@pytest.mark.parametrize(
+    "spoken,written",
+    [
+        ("A B C 하이픈 일 이 삼", "ABC-123"),
+        ("A B C 언더바 일 이 삼", "ABC_123"),
+        ("A B C 언더스코어 일 이 삼", "ABC_123"),
+        ("E M P 슬래시 삼 사 오", "EMP/345"),
+        ("A B C 골뱅이 일 이 삼", "ABC@123"),
+    ],
+)
+def test_spoken_symbol_matches_written_symbol(spoken: str, written: str):
+    assert _ko(spoken) == _ko(written)
+
+
+def test_code_only_symbol_kept_in_prose():
+    # 골뱅이 is also a dish (sea snail): replaced only next to a code.
+    assert _ko("골뱅이 무침 주세요") == "골뱅이 무침 주세요"

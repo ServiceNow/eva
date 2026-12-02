@@ -172,7 +172,6 @@ _JA_LOANWORDS = _LoanwordMapper("ja", _KATA, rf"[^{_KATA}]|$")
 # Katakana names of Latin letters, used when spelling codes.
 _JA_LETTER_NAMES: dict[str, str] = {
     "エー": "a",
-    "エイ": "a",
     "ビー": "b",
     "シー": "c",
     "ディー": "d",
@@ -183,9 +182,7 @@ _JA_LETTER_NAMES: dict[str, str] = {
     "エッチ": "h",
     "アイ": "i",
     "ジェー": "j",
-    "ジェイ": "j",
     "ケー": "k",
-    "ケイ": "k",
     "エル": "l",
     "エム": "m",
     "エヌ": "n",
@@ -203,7 +200,6 @@ _JA_LETTER_NAMES: dict[str, str] = {
     "ワイ": "y",
     "ゼット": "z",
     "ズィー": "z",
-    "ゼッド": "z",
 }
 # Katakana digit words: ゼロ and English number words.
 _JA_KATA_DIGITS: dict[str, str] = {
@@ -236,7 +232,18 @@ _JA_KANA_DIGITS: dict[str, str] = {
     "はち": "8",
     "きゅう": "9",
 }
-_JA_STRONG = {**_JA_LETTER_NAMES, **_JA_KATA_DIGITS}
+# Spoken symbols inside a spelled code (イー、エム、ピー、アンダーバー、さん = EMP_3).
+# Written symbols are dropped by the normalizer (EMP_3 -> emp3), so these are too.
+# They only count inside a code run, so ドット柄 or ハイフンでつなぐ are left alone.
+_JA_SYMBOL_NAMES: dict[str, str] = {
+    "ハイフン": "",
+    "アンダースコア": "",
+    "アンダーバー": "",
+    "スラッシュ": "",
+    "アットマーク": "",
+    "ドット": "",
+}
+_JA_STRONG = {**_JA_LETTER_NAMES, **_JA_KATA_DIGITS, **_JA_SYMBOL_NAMES}
 _JA_CODE_TOKEN = "|".join(sorted(list(_JA_STRONG) + list(_JA_KANA_DIGITS), key=len, reverse=True)) + "|[A-Za-z0-9]"
 _JA_CODE_SEP = "[、・,，\\s]"
 _JA_CODE_TOKEN_RE = re.compile(_JA_CODE_TOKEN)
@@ -781,6 +788,12 @@ class KoreanTextNormalizer(BaseTextNormalizer):
     8. Join a number and its counter (20 살 → 20살) and adjacent digit groups
     9. Collapse whitespace (word spaces are kept)
     """
+
+    # Spoken punctuation in spelled IDs, applied by ``normalize_text`` as for the
+    # JSON-configured languages (A B C 하이픈 일 이 삼 = ABC-123). 골뱅이 is also a
+    # dish, so it is replaced only next to a code.
+    spoken_symbols = {"하이픈": "-", "대시": "-", "언더스코어": "_", "언더바": "_", "슬래시": "/", "닷": "."}
+    spoken_symbols_code_only = {"골뱅이": "@"}
 
     def __init__(self, ignore_patterns: str = ""):
         self._ignore_patterns = ignore_patterns or _KO_FILLERS.pattern
