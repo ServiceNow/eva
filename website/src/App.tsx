@@ -6,18 +6,24 @@ import { Hero } from './components/hero/Hero';
 import { ArchitectureDiagram } from './components/architecture/ArchitectureDiagram';
 import { MetricsExplorer } from './components/metrics/MetricsExplorer';
 import { LeaderboardSection } from './components/leaderboard/LeaderboardSection';
+import { MultilingualSection } from './components/leaderboard/MultilingualSection';
 import { ConversationDemo } from './components/conversation/ConversationDemo';
 import { LimitationsSection } from './components/limitations/LimitationsSection';
 import { ThemeContext, themeColors, type ThemeMode } from './styles/theme';
 
-export type TabId = 'intro' | 'architecture' | 'metrics' | 'results' | 'demo' | 'limitations' | 'acknowledgements';
+export type TabId =
+  | 'intro' | 'architecture' | 'metrics' | 'results' | 'results-english' | 'results-archived' | 'demo' | 'limitations' | 'acknowledgements';
 
 const validTabs: Set<string> = new Set<TabId>([
-  'intro', 'architecture', 'metrics', 'results', 'demo', 'limitations', 'acknowledgements',
+  'intro', 'architecture', 'metrics', 'results', 'results-english', 'results-archived', 'demo', 'limitations', 'acknowledgements',
 ]);
+
+// Earlier link names, kept so existing links still open the right page.
+const legacyHashes: Record<string, TabId> = { 'results-multilingual': 'results' };
 
 function getTabFromHash(): TabId {
   const hash = window.location.hash.slice(1); // remove '#'
+  if (hash in legacyHashes) return legacyHashes[hash];
   if (hash && validTabs.has(hash)) return hash as TabId;
   return 'intro';
 }
@@ -28,7 +34,9 @@ const TAB_TITLES: Record<TabId, string> = {
   intro: DEFAULT_TITLE,
   architecture: 'EVA - Architecture',
   metrics: 'EVA - Methodology',
-  results: 'EVA - Results',
+  results: 'EVA - Multilingual Results',
+  'results-english': 'EVA - English Results',
+  'results-archived': 'EVA - Archived Results',
   demo: 'EVA - Demo',
   limitations: 'EVA - Limitations & Future',
   acknowledgements: 'EVA - Contributors',
@@ -85,7 +93,9 @@ function App() {
           {activeTab === 'intro' && <Hero />}
           {activeTab === 'architecture' && <ArchitectureDiagram />}
           {activeTab === 'metrics' && <MetricsExplorer />}
-          {activeTab === 'results' && <LeaderboardSection />}
+          {activeTab === 'results' && <MultilingualSection />}
+          {activeTab === 'results-english' && <LeaderboardSection />}
+          {activeTab === 'results-archived' && <LeaderboardSection archived />}
           {activeTab === 'demo' && <ConversationDemo />}
           {activeTab === 'limitations' && <LimitationsSection />}
           {activeTab === 'acknowledgements' && <AcknowledgementsSection />}
