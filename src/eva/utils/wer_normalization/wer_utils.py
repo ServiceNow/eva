@@ -251,8 +251,10 @@ def normalize_text(text: str, language: str = "en") -> str:
         text = normalize_apostrophes(text)
         text = collapse_single_letters(text)
         text = _RE_SPELLED_DASH.sub(" ", text)
-        if config is not None:
-            text = _replace_spoken_symbols(text, config.spoken_symbols, config.spoken_symbols_code_only)
+        # Spoken symbols come from the JSON config, or from the normalizer itself (ko).
+        symbols = config if config is not None else normalizer
+        if hasattr(symbols, "spoken_symbols"):
+            text = _replace_spoken_symbols(text, symbols.spoken_symbols, symbols.spoken_symbols_code_only)
         if config is not None and config.join_hyphenated_compounds:
             text = _normalize_hyphen_groups(text, True, _number_word_checker(config))
         else:

@@ -21,7 +21,7 @@ def _ja(s: str) -> str:
     [
         # katakana letter names vs Latin letters in spelled codes
         ("イー・エム・ピー", "EMP"),
-        ("イー、ピー、エックス、ワイ、イー、ケイ", "EPXYEK"),
+        ("イー、ピー、エックス、ワイ、イー、ケー", "EPXYEK"),
         ("ワイ、ピー、さん、ジー、ブイ、キュー", "YP3GVQ"),
         ("ディーシー", "DC"),
         ("イーエム", "EM"),
@@ -37,7 +37,14 @@ def _ja(s: str) -> str:
         # English digits in katakana
         ("ワン、ツー、スリー", "123"),
         ("エー、スリー", "A3"),
-        ("スリー、ゼロ", "三〇"),
+        # 〇 is read まる; ０ is a full-width zero
+        ("スリー、まる", "三〇"),
+        ("スリー、ゼロ", "三０"),
+        # spoken symbols inside a code
+        ("イー、エム、ピー、アンダーバー、さん", "EMP_3"),
+        ("イー、エム、ピー、アンダースコア、さん", "EMP_3"),
+        ("イー、エム、ピー、ハイフン、さん", "EMP-3"),
+        ("エー、ビー、スラッシュ、いち", "AB/1"),
     ],
 )
 def test_codes(spoken: str, written: str):
@@ -60,6 +67,8 @@ def test_codes(spoken: str, written: str):
         "イーメール",
         "ワイシャツ",
         "アイスティー",
+        "ドット柄のシャツ",
+        "ハイフンでつなぐ",
     ],
 )
 def test_ordinary_words_not_turned_into_letters(text: str):

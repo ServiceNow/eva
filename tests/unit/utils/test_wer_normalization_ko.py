@@ -189,3 +189,22 @@ async def test_metric_scores_spoken_date_as_correct():
     )
     result = await metric.compute(ctx)
     assert result.details["cer"] == 0.0
+
+
+@pytest.mark.parametrize(
+    "spoken,written",
+    [
+        ("A B C 하이픈 일 이 삼", "ABC-123"),
+        ("A B C 언더바 일 이 삼", "ABC_123"),
+        ("A B C 언더스코어 일 이 삼", "ABC_123"),
+        ("E M P 슬래시 삼 사 오", "EMP/345"),
+        ("A B C 골뱅이 일 이 삼", "ABC@123"),
+    ],
+)
+def test_spoken_symbol_matches_written_symbol(spoken: str, written: str):
+    assert _ko(spoken) == _ko(written)
+
+
+def test_code_only_symbol_kept_in_prose():
+    # 골뱅이 is also a dish (sea snail): replaced only next to a code.
+    assert _ko("골뱅이 무침 주세요") == "골뱅이 무침 주세요"
