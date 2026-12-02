@@ -21,13 +21,14 @@ function Sub({ base, sub }: { base: string; sub: string }) {
   return <>{base}<sub className="text-[0.7em]">{sub}</sub></>;
 }
 
-interface ScatterPoint {
+export interface ScatterPoint {
   id: string;
   name: string;
   type: 'cascade' | 's2s' | '2-part';
   stt: string;
   llm: string;
   tts: string;
+  note?: string;
   plotX: number;
   plotY: number;
   xLower: number;
@@ -43,11 +44,14 @@ interface CustomTooltipProps {
   payload?: Array<{ payload: ScatterPoint }>;
   xSub: string;
   ySub: string;
+  baseline?: Map<string, ScatterPoint>;
+  baselineLabel?: string;
 }
 
-function CustomTooltip({ active, payload, xSub, ySub }: CustomTooltipProps) {
+function CustomTooltip({ active, payload, xSub, ySub, baseline, baselineLabel }: CustomTooltipProps) {
   if (!active || !payload?.length) return null;
   const s = payload[0].payload;
+  const reference = baseline?.get(s.id);
   const typeLabel = s.type === 'cascade' ? 'Cascade' : s.type === '2-part' ? 'Hybrid' : 'Speech-to-Speech';
   const typeColor = s.type === 'cascade' ? 'bg-purple/20 text-purple-light' : s.type === '2-part' ? 'bg-emerald-500/20 text-emerald-400' : 'bg-blue/20 text-blue-light';
   return (
@@ -65,6 +69,16 @@ function CustomTooltip({ active, payload, xSub, ySub }: CustomTooltipProps) {
           <span className="text-text-muted font-mono">[{s.yLower.toFixed(2)}, {s.yUpper.toFixed(2)}]</span>
         </div>
       </div>
+      {reference && (
+        <div className="text-xs mt-2 pt-2 border-t border-border-default">
+          <div className="text-text-secondary mb-0.5">{baselineLabel} (faded point):</div>
+          <div className="text-text-muted">
+            <Sub base="EVA-A" sub={xSub} /> <span className="font-mono">{reference.plotX.toFixed(2)}</span>
+            {' · '}
+            <Sub base="EVA-X" sub={ySub} /> <span className="font-mono">{reference.plotY.toFixed(2)}</span>
+          </div>
+        </div>
+      )}
       {s.type === 'cascade' && (s.stt !== '-' || s.tts !== '-') && (
         <div className="text-[10px] text-text-muted mt-1.5 space-y-0.5">
           <div>STT: {s.stt}</div>
@@ -72,6 +86,7 @@ function CustomTooltip({ active, payload, xSub, ySub }: CustomTooltipProps) {
           <div>TTS: {s.tts}</div>
         </div>
       )}
+      {s.note && <div className="text-[10px] text-text-muted mt-1.5">{s.note}</div>}
       <div className="mt-1.5">
         <span className={`text-[10px] px-1.5 py-0.5 rounded-full font-medium ${typeColor}`}>
           {typeLabel}
@@ -149,6 +164,38 @@ function ParetoLine({ frontier }: { frontier: { plotX: number; plotY: number }[]
   );
 }
 
+/** Faded reference points (English), each joined by a line to the same system's point; systems absent from the shown data are skipped. */
+function BaselineLayer({ baseline, data }: { baseline: ScatterPoint[]; data: ScatterPoint[] }) {
+  const xScale = useXAxisScale();
+  const yScale = useYAxisScale();
+  if (!xScale || !yScale) return null;
+  const current = new Map(data.map(d => [d.id, d]));
+  return (
+    <g pointerEvents="none">
+      {baseline.map(b => {
+        const target = current.get(b.id);
+        if (!target) return null;
+        const { fill } = getPointColor(b.type);
+        return (
+          <g key={b.id}>
+            <line
+              x1={xScale(b.plotX)}
+              y1={yScale(b.plotY)}
+              x2={xScale(target.plotX)}
+              y2={yScale(target.plotY)}
+              stroke={fill}
+              strokeOpacity={0.45}
+              strokeWidth={1.5}
+              strokeDasharray="3 3"
+            />
+            <circle cx={xScale(b.plotX)} cy={yScale(b.plotY)} r={6} fill={fill} fillOpacity={0.2} stroke={fill} strokeOpacity={0.5} />
+          </g>
+        );
+      })}
+    </g>
+  );
+}
+
 interface PlotConfig {
   title: string;
   description: React.ReactNode;
@@ -158,7 +205,9 @@ interface PlotConfig {
   domain: [number, number];
 }
 
-const plots: PlotConfig[] = [
+/** The four scatter views; `k` is the number of trials per scenario behind pass@k and pass^k. */
+function plotsFor(k: number): PlotConfig[] {
+  return [
   {
     title: 'pass@1',
     description: (<>
@@ -170,9 +219,9 @@ const plots: PlotConfig[] = [
     domain: [0, 1],
   },
   {
-    title: 'pass@k (k=5)',
+    title: `pass@k (k=${k})`,
     description: (<>
-      Percent of scenarios where at least 1 of k=5 trials surpasses metric-specific thresholds in all metrics in the category. Error bars (95% confidence intervals) reflect stochastic model behavior rather than measurement noise (see paper section 4.2).
+      Percent of scenarios where at least 1 of k={k} trials surpasses metric-specific thresholds in all metrics in the category. Error bars (95% confidence intervals) reflect stochastic model behavior rather than measurement noise (see paper section 4.2).
     </>),
     subscript: 'pass@k',
     xMetric: 'EVA-A_pass_at_k',
@@ -180,9 +229,9 @@ const plots: PlotConfig[] = [
     domain: [0, 1],
   },
   {
-    title: 'pass^k (k=5)',
+    title: `pass^k (k=${k})`,
     description: (<>
-      Per-scenario probability of all k=5 trials succeeding (scenario pass rate raised to the k-th power) for that category, averaged across scenarios. Error bars (95% confidence intervals) reflect stochastic model behavior rather than measurement noise (see paper section 4.2).
+      Per-scenario probability of all k={k} trials succeeding (scenario pass rate raised to the k-th power) for that category, averaged across scenarios. Error bars (95% confidence intervals) reflect stochastic model behavior rather than measurement noise (see paper section 4.2).
     </>),
     subscript: 'pass^k',
     xMetric: 'EVA-A_pass_power_k',
@@ -199,7 +248,8 @@ const plots: PlotConfig[] = [
     yMetric: 'EVA-X_mean',
     domain: [0, 1],
   },
-];
+  ];
+}
 
 function getPointColor(type: string): { fill: string; stroke: string } {
   if (type === '2-part') return { fill: twoPartColor, stroke: twoPartStroke };
@@ -210,12 +260,13 @@ function getPointColor(type: string): { fill: string; stroke: string } {
 interface ScatterPlotProps {
   systems: SystemStats[];
   domain: DomainOrPooled;
+  /** Trials per scenario behind pass@k and pass^k. */
+  passK?: number;
 }
 
-export function ScatterPlot({ systems, domain }: ScatterPlotProps) {
-  const colors = useThemeColors();
+export function ScatterPlot({ systems, domain, passK = 5 }: ScatterPlotProps) {
   const [index, setIndex] = useState(0);
-  const isMobile = useIsMobile();
+  const plots = plotsFor(passK);
   const plot = plots[index];
 
   const data: ScatterPoint[] = groupedSystems(systems).flatMap(s => {
@@ -239,7 +290,6 @@ export function ScatterPlot({ systems, domain }: ScatterPlotProps) {
       yErr: [y.point - y.ci_lower, y.ci_upper - y.point],
     }];
   });
-  const frontierLine = computeParetoFrontier(data);
 
   const prev = () => setIndex((i) => (i - 1 + plots.length) % plots.length);
   const next = () => setIndex((i) => (i + 1) % plots.length);
@@ -279,8 +329,67 @@ export function ScatterPlot({ systems, domain }: ScatterPlotProps) {
         </button>
       </div>
 
-      {/* Chart + legend - stacked on mobile, side by side on desktop */}
-      <div className="flex flex-col lg:flex-row lg:items-center gap-6 max-w-4xl mx-auto">
+      <EvaScatterChart data={data} subscript={plot.subscript} domain={plot.domain} />
+    </div>
+  );
+}
+
+interface EvaScatterChartProps {
+  data: ScatterPoint[];
+  subscript: string;
+  domain: [number, number];
+  /** Faded points to compare against (e.g. English), joined to the matching system in `data`. */
+  baseline?: ScatterPoint[];
+  baselineLabel?: string;
+  /** Show every baseline point; otherwise only the hovered system's. */
+  showBaseline?: boolean;
+  onShowBaselineChange?: (show: boolean) => void;
+}
+
+const legendTypes: { type: ScatterPoint['type']; label: string; color: string }[] = [
+  { type: 'cascade', label: 'Cascade', color: cascadeColor },
+  { type: '2-part', label: 'Hybrid', color: twoPartColor },
+  { type: 's2s', label: 'Speech-to-Speech', color: s2sColor },
+];
+
+/** EVA-A vs EVA-X scatter with CI error bars, Pareto frontier and a legend of the system types present. */
+export function EvaScatterChart({
+  data,
+  subscript,
+  domain,
+  baseline,
+  baselineLabel,
+  showBaseline,
+  onShowBaselineChange,
+}: EvaScatterChartProps) {
+  const colors = useThemeColors();
+  const isMobile = useIsMobile();
+  const [hoveredId, setHoveredId] = useState<string | null>(null);
+  const visibleBaseline = showBaseline ? baseline : baseline?.filter(b => b.id === hoveredId);
+  const frontierLine = computeParetoFrontier(data);
+  const presentTypes = new Set(data.map(d => d.type));
+
+  return (
+    <div className="max-w-4xl mx-auto">
+      {baseline && onShowBaselineChange && (
+        <button
+          type="button"
+          role="switch"
+          aria-checked={!!showBaseline}
+          onClick={() => onShowBaselineChange(!showBaseline)}
+          className="mb-4 inline-flex items-center gap-2.5 text-xs sm:text-sm text-text-secondary hover:text-text-primary select-none"
+        >
+          <span
+            className={`relative inline-flex h-5 w-9 flex-shrink-0 rounded-full transition-colors ${showBaseline ? 'bg-purple' : 'bg-bg-hover border border-border-default'}`}
+          >
+            <span
+              className={`absolute top-0.5 h-4 w-4 rounded-full bg-white shadow transition-transform ${showBaseline ? 'translate-x-[18px]' : 'translate-x-0.5'}`}
+            />
+          </span>
+          Show {baselineLabel} scores for reference
+        </button>
+      )}
+      <div className="flex flex-col lg:flex-row lg:items-center gap-6">
         {/* Chart */}
         <div className="flex-1 min-w-0">
           <div style={{ width: '100%', aspectRatio: '1' }} className="[&_.recharts-surface]:overflow-visible min-h-[300px] sm:min-h-[400px]">
@@ -290,7 +399,7 @@ export function ScatterPlot({ systems, domain }: ScatterPlotProps) {
                 <XAxis
                   type="number"
                   dataKey="plotX"
-                  domain={plot.domain}
+                  domain={domain}
                   ticks={axisTicks}
                   allowDataOverflow={true}
                   tickFormatter={(v: number) => v.toFixed(1)}
@@ -298,13 +407,13 @@ export function ScatterPlot({ systems, domain }: ScatterPlotProps) {
                   tick={{ fill: colors.text.secondary, fontSize: 11 }}
                   label={({ viewBox }) => {
                     const { x, y, width } = viewBox as { x: number; y: number; width: number };
-                    return <AxisLabel x={x + width / 2} y={y + (isMobile ? 35 : 50)} base="Accuracy (EVA-A" sub={plot.subscript} suffix=")" fill={colors.accent.purpleLight} small={isMobile} />;
+                    return <AxisLabel x={x + width / 2} y={y + (isMobile ? 35 : 50)} base="Accuracy (EVA-A" sub={subscript} suffix=")" fill={colors.accent.purpleLight} small={isMobile} />;
                   }}
                 />
                 <YAxis
                   type="number"
                   dataKey="plotY"
-                  domain={plot.domain}
+                  domain={domain}
                   ticks={axisTicks}
                   allowDataOverflow={true}
                   tickFormatter={(v: number) => v.toFixed(1)}
@@ -312,12 +421,28 @@ export function ScatterPlot({ systems, domain }: ScatterPlotProps) {
                   tick={{ fill: colors.text.secondary, fontSize: 11 }}
                   label={({ viewBox }) => {
                     const { x, y, height } = viewBox as { x: number; y: number; height: number };
-                    return <AxisLabel x={x - (isMobile ? 2 : 8)} y={y + height / 2} base="Experience (EVA-X" sub={plot.subscript} suffix=")" fill={colors.accent.blueLight} angle={-90} small={isMobile} />;
+                    return <AxisLabel x={x - (isMobile ? 2 : 8)} y={y + height / 2} base="Experience (EVA-X" sub={subscript} suffix=")" fill={colors.accent.blueLight} angle={-90} small={isMobile} />;
                   }}
                 />
-                <Tooltip content={<CustomTooltip xSub={plot.subscript} ySub={plot.subscript} />} cursor={false} />
+                <Tooltip
+                  content={
+                    <CustomTooltip
+                      xSub={subscript}
+                      ySub={subscript}
+                      baseline={baseline && new Map(baseline.map(b => [b.id, b]))}
+                      baselineLabel={baselineLabel}
+                    />
+                  }
+                  cursor={false}
+                />
+                {visibleBaseline && <BaselineLayer baseline={visibleBaseline} data={data} />}
                 <ParetoLine frontier={frontierLine} />
-                <Scatter data={data} fill={cascadeColor}>
+                <Scatter
+                  data={data}
+                  fill={cascadeColor}
+                  onMouseEnter={(_: unknown, index: number) => setHoveredId(data[index].id)}
+                  onMouseLeave={() => setHoveredId(null)}
+                >
                   <ErrorBar dataKey="xErr" direction="x" width={4} strokeWidth={1} stroke={colors.text.muted} />
                   <ErrorBar dataKey="yErr" direction="y" width={4} strokeWidth={1} stroke={colors.text.muted} />
                   {data.map((s) => {
@@ -340,18 +465,12 @@ export function ScatterPlot({ systems, domain }: ScatterPlotProps) {
 
         {/* Legend - horizontal wrap on mobile, vertical on desktop */}
         <div className="flex flex-wrap justify-center gap-x-4 gap-y-2 lg:flex-col lg:gap-3 lg:flex-shrink-0 lg:pr-2">
-          <div className="flex items-center gap-2 text-xs sm:text-sm text-text-secondary">
-            <div className="w-3 h-3 sm:w-3.5 sm:h-3.5 rounded-full flex-shrink-0" style={{ backgroundColor: cascadeColor }} />
-            <span className="whitespace-nowrap">Cascade</span>
-          </div>
-          <div className="flex items-center gap-2 text-xs sm:text-sm text-text-secondary">
-            <div className="w-3 h-3 sm:w-3.5 sm:h-3.5 rounded-full flex-shrink-0" style={{ backgroundColor: twoPartColor }} />
-            <span className="whitespace-nowrap">Hybrid</span>
-          </div>
-          <div className="flex items-center gap-2 text-xs sm:text-sm text-text-secondary">
-            <div className="w-3 h-3 sm:w-3.5 sm:h-3.5 rounded-full flex-shrink-0" style={{ backgroundColor: s2sColor }} />
-            <span className="whitespace-nowrap">Speech-to-Speech</span>
-          </div>
+          {legendTypes.filter(t => presentTypes.has(t.type)).map(t => (
+            <div key={t.type} className="flex items-center gap-2 text-xs sm:text-sm text-text-secondary">
+              <div className="w-3 h-3 sm:w-3.5 sm:h-3.5 rounded-full flex-shrink-0" style={{ backgroundColor: t.color }} />
+              <span className="whitespace-nowrap">{t.label}</span>
+            </div>
+          ))}
           <div className="flex items-center gap-2 text-xs sm:text-sm text-text-secondary">
             <div className="w-5 sm:w-6 h-0 border-t-2 border-dashed flex-shrink-0" style={{ borderColor: frontierColor }} />
             <span className="whitespace-nowrap">Pareto Frontier</span>
