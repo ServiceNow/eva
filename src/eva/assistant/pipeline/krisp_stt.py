@@ -20,7 +20,6 @@ Finalization (VAD-driven, like AssemblyAI's ``vad_force_turn_endpoint``):
 
 import asyncio
 import json
-import time
 from collections.abc import AsyncGenerator
 from typing import Any
 
@@ -41,6 +40,7 @@ from pipecat.processors.frame_processor import FrameDirection
 from pipecat.services.settings import STTSettings
 from pipecat.services.stt_service import WebsocketSTTService
 
+from eva.assistant.pipeline.nvidia_stt import current_time_ms
 from eva.utils.logging import get_logger
 
 logger = get_logger(__name__)
@@ -57,10 +57,6 @@ SUPPORTED_LANGUAGE_HINTS = frozenset({"en", "de", "es", "fr", "nl", "pt", "it", 
 _READY_TIMEOUT_SECS = 10.0
 # Seconds after a requested finalize to wait for the ``turn`` message before flushing anyway.
 _FINALIZE_TIMEOUT_SECS = 3.0
-
-
-def current_time_ms() -> str:
-    return str(int(round(time.time() * 1000)))
 
 
 def _words_to_text(words: list[dict[str, Any]] | None) -> str:
@@ -302,10 +298,7 @@ class KrispSTTService(WebsocketSTTService):
             except json.JSONDecodeError:
                 logger.warning(f"{self} non-JSON message received")
                 continue
-            try:
-                await self._handle_message(data)
-            except Exception as e:
-                logger.error(f"{self} error processing message {data.get('type')}: {e}")
+            await self._handle_message(data)
 
     async def _handle_message(self, data: dict[str, Any]):
         msg_type = data.get("type")
