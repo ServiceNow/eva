@@ -49,7 +49,9 @@ def _serialize(values: dict, parsed, pipeline_mode: str = "LLM", perturbation_mo
 
 
 def _load_isolated(env_file: Path) -> RunConfig:
-    with patch.dict(os.environ, {"PATH": os.environ["PATH"]}, clear=True):
+    # The default (cascade) user simulator requires these keys.
+    env = {"PATH": os.environ["PATH"], "ELEVENLABS_API_KEY": "test_key", "CARTESIA_API_KEY": "test_key"}
+    with patch.dict(os.environ, env, clear=True):
         return RunConfig(_env_file=env_file, _cli_parse_args=False)
 
 
@@ -98,6 +100,7 @@ def test_perturbation_accent_serialization_constructs_runconfig(tmp_path: Path) 
         "EVA_MODEL__TTS_PARAMS": {"api_key": "k", "model": "sonic"},
         "EVA_DOMAIN": "airline",
         "EVA_PERTURBATION__ACCENT": "french",
+        "EVA_USER_SIMULATOR__PROVIDER": "elevenlabs",  # accent variants require the ElevenLabs caller
     }
     env_file = tmp_path / ".env"
     env_file.write_text(_serialize(values, parsed, perturbation_mode="Accent"))

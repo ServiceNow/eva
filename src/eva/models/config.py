@@ -449,7 +449,8 @@ class PerturbationConfig(BaseModel):
     - connection_degradation: stacks codec artifacts, packet loss, and volume fluctuation on top
 
     Agent ID env vars follow the pattern EVA_{TYPE}_USER_F / EVA_{TYPE}_USER_M.
-    Default (no accent/behavior): EVA_EN_USER_F and EVA_EN_USER_M (language defaults to English).
+    Accent variants and non-English languages are only supported by the ElevenLabs user simulator, which
+    selects agent IDs; its default (no accent/behavior) uses EVA_EN_USER_F and EVA_EN_USER_M.
     """
 
     model_config = ConfigDict(extra="forbid")
@@ -713,7 +714,7 @@ class RunConfig(BaseSettings):
     )
 
     user_simulator: UserSimulatorConfig = Field(
-        default_factory=ElevenLabsSimulatorConfig,
+        default_factory=CascadeSimulatorConfig,
         description="Configuration for the provider that simulates the caller.",
     )
     # User simulator language — picks per-language ElevenLabs agent IDs
