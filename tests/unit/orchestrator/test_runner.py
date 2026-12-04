@@ -21,8 +21,9 @@ _BASE_ENV = {
     # The default (cascade) user simulator requires these keys.
     "ELEVENLABS_API_KEY": "test_key",
     "CARTESIA_API_KEY": "test_key",
+    "OPENAI_API_KEY": "test_key",
 }
-_SIMULATOR_KEYS_ENV = {"ELEVENLABS_API_KEY": "test_key", "CARTESIA_API_KEY": "test_key"}
+_SIMULATOR_KEYS_ENV = {"ELEVENLABS_API_KEY": "test_key", "CARTESIA_API_KEY": "test_key", "OPENAI_API_KEY": "test_key"}
 
 
 def _make_record(record_id: str):
