@@ -172,13 +172,13 @@ def test_plan_examples(ref, hyp, strict, after, english):
     ],
 )
 def test_phonetic_match(ref_word, hyp_word):
-    assert phonetic_match(ref_word, hyp_word)
+    assert phonetic_match(ref_word, hyp_word, "hi")
 
 
 @pytest.mark.parametrize("latin,deva", [("booking", "बुकिंग"), ("march", "मार्च"), ("confirmation", "कन्फर्मेशन")])
 def test_phonetic_match_works_in_both_directions(latin, deva):
-    assert phonetic_match(deva, latin)
-    assert phonetic_match(latin, deva)
+    assert phonetic_match(deva, latin, "hi")
+    assert phonetic_match(latin, deva, "hi")
 
 
 @pytest.mark.parametrize(
@@ -210,7 +210,7 @@ def test_phonetic_match_works_in_both_directions(latin, deva):
     ],
 )
 def test_phonetic_no_match(ref_word, hyp_word):
-    assert not phonetic_match(ref_word, hyp_word)
+    assert not phonetic_match(ref_word, hyp_word, "hi")
 
 
 @pytest.mark.parametrize(
@@ -307,4 +307,4 @@ def test_english_view_rescues_next_to_a_lexicon_word(ref, hyp, rescued):
 )
 def test_romanized_hindi_counts_as_correct(deva, latin):
     # Hindi written in Latin script by the STT is the same word: the phonetic matcher accepts it.
-    assert phonetic_match(deva, latin)
+    assert phonetic_match(deva, latin, "hi")

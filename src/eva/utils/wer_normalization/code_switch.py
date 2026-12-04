@@ -20,17 +20,26 @@ Rescued hypothesis regions are replaced with the reference tokens and the
 alignment is recomputed, so the reconciled WER can never exceed the strict one.
 """
 
+import json
 from dataclasses import dataclass, field
 from functools import lru_cache
+from typing import Any
 
 import jiwer
 import regex
 
+from eva.utils.wer_normalization.engine import CONFIGS_DIR, LanguageConfig, load_loanword_native_words
 from eva.utils.wer_normalization.wer_utils import _make_normalizer, normalize_text
 
-# Tokens in the primary language's own script. Only languages listed here get
-# the script split; the others would need a same-script approach.
-_PRIMARY_SCRIPTS = {"hi": regex.compile(r"\p{Devanagari}")}
+
+@lru_cache(maxsize=8)
+def _primary_script(language: str) -> regex.Pattern:
+    """A letter of the primary language's own script: a non-Latin letter of its ``letter_class``.
+
+    Latin-script languages match nothing, so they would need a same-script approach.
+    """
+    return regex.compile(rf"(?![\p{{Latin}}\d])[{LanguageConfig.load(language).letter_class}]")
+
 
 _RE_LATIN = regex.compile(r"\p{Latin}")
 _RE_DIGIT_SPACE = regex.compile(r"(?<=\d) (?=\d)")
@@ -41,27 +50,66 @@ MAX_REGION_TOKENS = 4
 MATCHER_SECONDARY_VIEW = "secondary_view"
 MATCHER_PHONETIC = "phonetic"
 
-# --- Phonetic matcher (Devanagari reference word vs Latin STT word) ---------
+# --- Phonetic matcher (primary-script reference word vs Latin STT word) -----
 # Both words are reduced to a consonant key, which must be identical:
 # नेटवर्क / network -> ntwrk. Vowels, halant and y are dropped; aspirated and
 # unaspirated consonants share a key letter. S = sh, C = ch. A consonant
 # repeated across a vowel is kept twice (refunded -> rfndd, not रिफंड rfnd).
-_DEVANAGARI_KEY = {
-    "क": "k", "ख": "k", "ग": "g", "घ": "g", "ङ": "n",
-    "च": "C", "छ": "C", "ज": "j", "झ": "j", "ञ": "n",
-    "ट": "t", "ठ": "t", "ड": "d", "ढ": "d", "ण": "n",
-    "त": "t", "थ": "t", "द": "d", "ध": "d", "न": "n",
-    "प": "p", "फ": "f", "ब": "b", "भ": "b", "म": "m",
-    "र": "r", "ल": "l", "व": "w", "श": "S", "ष": "S", "स": "s", "ह": "h",
-    "ं": "n", "ँ": "n", "ः": "h",
-}  # fmt: skip
-# ऋ and its sign ृ are a consonant and a vowel: r, then a vowel (कृपया = krpy, ऋषि = rS).
-_VOCALIC_R = frozenset("ऋृ")
-# Anusvara / chandrabindu take the place of the next consonant: m before a
-# labial (नंबर = number), n otherwise (अंत, कंफर्म = confirm), and n at the end
-# of a word (मैं). devanagari_key looks at the next letter; the "n" in
-# _DEVANAGARI_KEY is not used for them.
-_LABIALS = frozenset("पबभम")
+# The primary-script tables live in ``configs/<lang>_phonetic.json``.
+
+
+@dataclass(frozen=True)
+class PhoneticRules:
+    """A script's side of the phonetic matcher, loaded from ``<lang>_phonetic.json``."""
+
+    word: regex.Pattern  # a whole word in the script
+    consonant_keys: dict[str, str]  # letter -> key letters
+    sign_keys: dict[str, str]  # non-letter signs with a key (visarga -> h)
+    # Nasal signs take the place of the next consonant: m before a labial
+    # (नंबर = number), n otherwise (अंत, कंफर्म = confirm).
+    nasal_signs: frozenset[str]
+    labials: frozenset[str]
+    # Letters that are a consonant and a vowel: r, then a vowel (कृपया = krpy, ऋषि = rS).
+    vocalic_r: frozenset[str]
+    vowels: frozenset[str]  # vowel letters and signs: each separates two consonants
+    inherent_vowel: bool  # a consonant with no vowel sign carries a vowel (abugidas)
+    no_inherent_vowel_before: frozenset[str]
+    virama: str
+    first_vowel: dict[str, str]  # vowel -> English letters it may be spelled with
+    first_vowel_any: frozenset[str]  # vowels that match any English vowel
+    first_vowel_glides: tuple[tuple[str, str, str], ...]  # (vowels, next letters, extra English letters)
+    # Native words and the English look-alike an STT may write instead (कमरा =
+    # room, not "camera"). Only these pairs are blocked: the same native word in
+    # Latin script (kamra) is still accepted as romanized speech.
+    stoplist: frozenset[tuple[str, str]]
+
+    @classmethod
+    def from_dict(cls, d: dict[str, Any]) -> "PhoneticRules":
+        signs = d.get("nasal_signs", "") + "".join(d.get("sign_keys", {})) + d.get("virama", "") + d.get("nukta", "")
+        return cls(
+            word=regex.compile(rf"\p{{{d['script']}}}+"),
+            consonant_keys=d["consonant_keys"],
+            sign_keys=d.get("sign_keys", {}),
+            nasal_signs=frozenset(d.get("nasal_signs", "")),
+            labials=frozenset(d.get("labials", "")),
+            vocalic_r=frozenset(d.get("vocalic_r", "")),
+            vowels=frozenset(d["vowels"]),
+            inherent_vowel=d.get("inherent_vowel", False),
+            no_inherent_vowel_before=frozenset(d["vowels"] + signs),
+            virama=d.get("virama", ""),
+            first_vowel=d.get("first_vowel", {}),
+            first_vowel_any=frozenset(d.get("first_vowel_any", "")),
+            first_vowel_glides=tuple((g["vowels"], g["before"], g["adds"]) for g in d.get("first_vowel_glides", [])),
+            stoplist=frozenset(tuple(p) for p in d.get("stoplist", [])),
+        )
+
+
+@lru_cache(maxsize=8)
+def phonetic_rules(language: str) -> PhoneticRules:
+    with open(CONFIGS_DIR / f"{language}_phonetic.json", encoding="utf-8") as f:
+        return PhoneticRules.from_dict(json.load(f))
+
+
 # English spellings, longest first; c, g and s are handled separately.
 _LATIN_KEY = [
     ("tion", "Sn"), ("sion", "Sn"), ("sch", "sk"), ("tch", "C"), ("dge", "j"),
@@ -69,27 +117,7 @@ _LATIN_KEY = [
     ("x", "ks"), ("q", "k"), ("v", "w"), ("z", "j"),
 ]  # fmt: skip
 _RE_LATIN_WORD = regex.compile(r"[a-z]+")
-_RE_DEVANAGARI_WORD = regex.compile(r"[\p{Devanagari}]+")
-# Native Hindi words and the English look-alike an STT may write instead (कमरा =
-# room, not "camera"). Only these pairs are blocked: the same Hindi word in Latin
-# script (kamra, milna) is still accepted as romanized Hindi.
-_PHONETIC_STOPLIST = frozenset(
-    {
-        ("कल", "call"),
-        ("बस", "bus"),
-        ("कमरा", "camera"),
-        ("कमरे", "camera"),
-        ("मिलना", "million"),
-        ("मिलने", "million"),
-        ("ज़रूरत", "jarrett"),
-        ("जरूरत", "jarrett"),
-    }
-)
 MIN_KEY_CONSONANTS = 3
-
-# A vowel sign or independent vowel separates two consonants in the key.
-# ॅ / ऍ (candra e) and ॆ ऎ ॊ ऒ (short e, short o) appear in loanwords (कॅमेरा).
-_DEVANAGARI_VOWELS = frozenset("अआइईउऊएऐओऔऑऍऎऒािीुूेैोौॉॅॆॊृ")
 
 
 def _dedupe(parts: list[str]) -> str:
@@ -106,20 +134,21 @@ def _dedupe(parts: list[str]) -> str:
     return "".join(key)
 
 
-def devanagari_key(word: str) -> str:
+def native_key(word: str, rules: PhoneticRules) -> str:
+    """Consonant key of a primary-script word."""
     parts = []
     for i, ch in enumerate(word):
-        if ch in "ंँ":
-            parts.append("m" if word[i + 1 : i + 2] in _LABIALS else "n")
-        elif ch in _VOCALIC_R:
+        if ch in rules.nasal_signs:
+            parts.append("m" if word[i + 1 : i + 2] in rules.labials else "n")
+        elif ch in rules.vocalic_r:
             parts += ["r", "|"]
-        elif ch in _DEVANAGARI_VOWELS:
+        elif ch in rules.vowels:
             parts.append("|")
-        elif ch in _DEVANAGARI_KEY:
-            parts.append(_DEVANAGARI_KEY[ch])
+        elif (key := rules.consonant_keys.get(ch, rules.sign_keys.get(ch))) is not None:
+            parts.append(key)
             # A consonant without a vowel sign or halant carries the inherent vowel.
             nxt = word[i + 1 : i + 2]
-            if nxt and nxt not in _DEVANAGARI_VOWELS and nxt not in "्ंँः़":
+            if rules.inherent_vowel and nxt and nxt not in rules.no_inherent_vowel_before:
                 parts.append("|")
     return _dedupe(parts)
 
@@ -159,68 +188,70 @@ def latin_keys(word: str) -> set[str]:
     return {_dedupe(k) for k in keys}
 
 
-# English vowel letters each Devanagari vowel can be spelled with. Only the
-# first vowel of a word is compared; the inherent vowel and अ match anything.
-_FIRST_VOWEL = {
-    "ा": "ao", "आ": "ao", "ि": "iey", "ी": "iey", "इ": "iey", "ई": "iey",
-    "ु": "uo", "ू": "uo", "उ": "uo", "ऊ": "uo", "े": "eai", "ए": "eai",
-    "ै": "ae", "ऐ": "ae", "ो": "o", "ओ": "o", "ौ": "oa", "औ": "oa", "ॉ": "oa", "ऑ": "oa",
-    "ॅ": "ae", "ऍ": "ae", "ॆ": "e", "ऎ": "e", "ॊ": "o", "ऒ": "o", "ृ": "iu", "ऋ": "iu",
-}  # fmt: skip
 _RE_LATIN_VOWEL_GROUP = regex.compile(r"[aeiouy]+")
 
 
-def _first_devanagari_vowel(word: str) -> str | None:
-    """English letters the word's first vowel may be spelled with; None = any."""
+def _first_native_vowel(word: str, rules: PhoneticRules) -> str | None:
+    """English letters the word's first vowel may be spelled with; None = any.
+
+    Only the first vowel of a word is compared; the inherent vowel and
+    ``first_vowel_any`` (अ) match anything.
+    """
     for i, ch in enumerate(word):
-        vowel = ch if ch in _FIRST_VOWEL else None
-        if vowel is None and ch in _DEVANAGARI_KEY and ch not in "ंँःृ":
+        vowel = ch if ch in rules.first_vowel else None
+        if vowel is None and ch in rules.consonant_keys:
             nxt = word[i + 1 : i + 2]
-            if nxt == "्":
+            if rules.virama and nxt == rules.virama:
                 continue
-            if nxt not in _FIRST_VOWEL:
-                return None  # inherent vowel
+            if nxt not in rules.first_vowel:
+                if rules.inherent_vowel:
+                    return None  # inherent vowel
+                continue
             vowel, i = nxt, i + 1
         if vowel is None:
-            if ch == "अ":
+            if ch in rules.first_vowel_any:
                 return None
             continue
-        letters = _FIRST_VOWEL[vowel]
-        if vowel in "आा" and word[i + 1 : i + 2] in ("इ", "य"):
-            letters += "iy"  # आइ / आय is the English "i" of flight, license
+        letters = rules.first_vowel[vowel]
+        for vowels, before, adds in rules.first_vowel_glides:
+            nxt = word[i + 1 : i + 2]
+            if vowel in vowels and nxt and nxt in before:
+                letters += adds  # आइ / आय is the English "i" of flight, license
         return letters
     return None
 
 
-def _first_vowel_compatible(deva_word: str, latin_word: str) -> bool:
-    letters = _first_devanagari_vowel(deva_word)
+def _first_vowel_compatible(native_word: str, latin_word: str, rules: PhoneticRules) -> bool:
+    letters = _first_native_vowel(native_word, rules)
     group = _RE_LATIN_VOWEL_GROUP.search(latin_word)
     return letters is None or group is None or any(c in letters for c in group.group())
 
 
-def phonetic_match(ref_word: str, hyp_word: str) -> bool:
-    """Are the two words the same word, one in Devanagari and one in Latin script?
+def phonetic_match(ref_word: str, hyp_word: str, language: str, rules: PhoneticRules | None = None) -> bool:
+    """Are the two words the same word, one in the primary script and one in Latin script?
 
-    The word may be English (नेटवर्क / network) or Hindi written in Latin script
-    (सकता / sakta); both count as correct.
+    The word may be English (नेटवर्क / network) or the primary language written in
+    Latin script (सकता / sakta); both count as correct.
 
     Works in both directions (कन्फर्म / confirm, booking / बुकिंग). Conservative
     on purpose: one word per script, identical consonant keys of at least three
-    consonants, and known English look-alikes of native Hindi words are excluded
-    (कमरा / camera).
+    consonants, and the stoplist's English look-alikes of native words are
+    excluded (कमरा / camera).
     The first vowels must also be compatible, so booking / backing differ;
     words that differ only in later vowels still match (confirm / conform).
+    ``rules`` overrides the language's ``<lang>_phonetic.json`` (used while generating it).
     """
+    rules = rules or phonetic_rules(language)
     if _RE_LATIN_WORD.fullmatch(ref_word):
         ref_word, hyp_word = hyp_word, ref_word
-    if not (_RE_DEVANAGARI_WORD.fullmatch(ref_word) and _RE_LATIN_WORD.fullmatch(hyp_word)):
+    if not (rules.word.fullmatch(ref_word) and _RE_LATIN_WORD.fullmatch(hyp_word)):
         return False
-    if (ref_word, hyp_word) in _PHONETIC_STOPLIST:
+    if (ref_word, hyp_word) in rules.stoplist:
         return False
-    ref_key = devanagari_key(ref_word)
+    ref_key = native_key(ref_word, rules)
     if len(ref_key) < MIN_KEY_CONSONANTS:
         return False
-    return ref_key in latin_keys(hyp_word) and _first_vowel_compatible(ref_word, hyp_word)
+    return ref_key in latin_keys(hyp_word) and _first_vowel_compatible(ref_word, hyp_word, rules)
 
 
 @dataclass
@@ -242,28 +273,21 @@ class ReconcileResult:
 
 
 @lru_cache(maxsize=8)
-def _primary_lexicon(language: str) -> dict[str, str]:
-    """The primary language's loanword lexicon (``hi_loanwords.json``: code -> कोड)."""
-    return getattr(_make_normalizer(language), "spelling_map", {})
-
-
-@lru_cache(maxsize=8)
 def _loanword_values(language: str) -> frozenset[str]:
     """Primary-script spellings of known secondary-language loanwords (``hi_loanwords.json`` values)."""
-    return frozenset(getattr(_make_normalizer(language), "spelling_map", {}).values())
-
-
-# Lexicon values that are also ordinary primary-language words (पास "near", सर
-# "head", जीरा "cumin"), or loans that are plain Hindi (the month names). They
-# are tagged primary even though the lexicon lists them.
-_PRIMARY_WORDS_IN_LEXICON = {
-    "hi": ("पास", "सर", "मेल", "जीरा", "जनवरी", "फ़रवरी", "मई", "जून", "जुलाई", "सितंबर"),
-}
+    return frozenset(getattr(_make_normalizer(language), "loanword_map", {}).values())
 
 
 @lru_cache(maxsize=8)
 def _primary_words_in_lexicon(language: str) -> frozenset[str]:
-    return frozenset(normalize_text(w, language) for w in _PRIMARY_WORDS_IN_LEXICON.get(language, ()))
+    """Lexicon spellings that are also ordinary primary-language words (``native_words`` in the lexicon).
+
+    पास "near", सर "head", or loans that are plain Hindi (the month names): they
+    are tagged primary even though the lexicon lists them.
+    """
+    path = LanguageConfig.load(language).loanwords_path
+    words = load_loanword_native_words(CONFIGS_DIR / path) if path else []
+    return frozenset(normalize_text(w, language) for w in words)
 
 
 def tag_token(token: str, primary: str, secondary: str) -> str:
@@ -283,10 +307,10 @@ def tag_token(token: str, primary: str, secondary: str) -> str:
 
 def _split_runs(raw: str, primary: str) -> list[tuple[bool, str]]:
     """Split raw text into maximal whitespace-token runs: (is_primary_script, text)."""
-    script = _PRIMARY_SCRIPTS.get(primary)
+    script = _primary_script(primary)
     runs: list[tuple[bool, list[str]]] = []
     for tok in raw.split():
-        is_primary = bool(script and script.search(tok))
+        is_primary = bool(script.search(tok))
         if runs and runs[-1][0] == is_primary:
             runs[-1][1].append(tok)
         else:
@@ -331,8 +355,10 @@ def _build_view(raw: str, primary: str, secondary: str) -> _View:
         else:
             # The primary rules map lexicon loanwords to the primary script (code -> कोड);
             # do the same here, or the views would not align around them.
-            lexicon = _primary_lexicon(primary)
-            v_run = [lexicon.get(t, t) for t in normalize_text(text, secondary).split()]
+            primary_normalizer = _make_normalizer(primary)
+            v_run = normalize_text(text, secondary).split()
+            if hasattr(primary_normalizer, "map_loanwords"):
+                v_run = primary_normalizer.map_loanwords(" ".join(v_run)).split()
         for pi, vi in _cut_points(p_run, v_run).items():
             key = len(p_all) + pi
             val = None if vi is None else len(v_all) + vi
@@ -411,7 +437,7 @@ def reconcile_code_switch(
                 continue
         if phonetic and re_ - rs == he - hs:
             for k in range(re_ - rs):
-                if phonetic_match(ref_p[rs + k], hyp_p[hs + k]):
+                if phonetic_match(ref_p[rs + k], hyp_p[hs + k], primary):
                     rescues.append(Rescue(ref_p[rs + k], hyp_p[hs + k], MATCHER_PHONETIC, rs + k))
                     replacements.append((hs + k, hs + k + 1, [ref_p[rs + k]]))
 
