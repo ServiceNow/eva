@@ -69,6 +69,8 @@ class PhoneticRules:
     # (नंबर = number), n otherwise (अंत, कंफर्म = confirm).
     nasal_signs: frozenset[str]
     labials: frozenset[str]
+    # Letters that are a consonant and a vowel: r, then a vowel (कृपया = krpy, ऋषि = rS).
+    vocalic_r: frozenset[str]
     vowels: frozenset[str]  # vowel letters and signs: each separates two consonants
     inherent_vowel: bool  # a consonant with no vowel sign carries a vowel (abugidas)
     no_inherent_vowel_before: frozenset[str]
@@ -90,6 +92,7 @@ class PhoneticRules:
             sign_keys=d.get("sign_keys", {}),
             nasal_signs=frozenset(d.get("nasal_signs", "")),
             labials=frozenset(d.get("labials", "")),
+            vocalic_r=frozenset(d.get("vocalic_r", "")),
             vowels=frozenset(d["vowels"]),
             inherent_vowel=d.get("inherent_vowel", False),
             no_inherent_vowel_before=frozenset(d["vowels"] + signs),
@@ -110,7 +113,7 @@ def phonetic_rules(language: str) -> PhoneticRules:
 # English spellings, longest first; c, g and s are handled separately.
 _LATIN_KEY = [
     ("tion", "Sn"), ("sion", "Sn"), ("sch", "sk"), ("tch", "C"), ("dge", "j"),
-    ("sh", "S"), ("ch", "C"), ("ph", "f"), ("th", "t"), ("ck", "k"), ("gh", ""), ("wh", "w"), ("qu", "kw"),
+    ("sh", "S"), ("ch", "C"), ("ph", "f"), ("th", "t"), ("ck", "k"), ("wh", "w"), ("qu", "kw"),
     ("x", "ks"), ("q", "k"), ("v", "w"), ("z", "j"),
 ]  # fmt: skip
 _RE_LATIN_WORD = regex.compile(r"[a-z]+")
@@ -137,6 +140,8 @@ def native_key(word: str, rules: PhoneticRules) -> str:
     for i, ch in enumerate(word):
         if ch in rules.nasal_signs:
             parts.append("m" if word[i + 1 : i + 2] in rules.labials else "n")
+        elif ch in rules.vocalic_r:
+            parts += ["r", "|"]
         elif ch in rules.vowels:
             parts.append("|")
         elif (key := rules.consonant_keys.get(ch, rules.sign_keys.get(ch))) is not None:
@@ -164,7 +169,11 @@ def latin_keys(word: str) -> set[str]:
                 break
         else:
             ch, prev, nxt = word[i], word[i - 1 : i], word[i + 1 : i + 2]
-            if ch == "c":
+            if ch == "g" and nxt == "h":
+                # gh is silent (night, caught), or f after u (laughter, roughly)
+                options = ("", "f") if prev == "u" else ("",)
+                i += 1
+            elif ch == "c":
                 options = ("s",) if nxt in ("e", "i", "y") else ("k",)
             elif ch == "g" and nxt in ("e", "i", "y"):
                 options = ("g", "j")

@@ -164,7 +164,7 @@ def test_surname_output():
         ("스물하나", "21"),
         ("열 하나", "11"),
         ("아흔아홉", "99"),
-        ("고객은 스물하나입니다", "고객은 21입니다"),
+        ("고객은 스물한 명입니다", "고객은 21명입니다"),
     ],
 )
 def test_existing_conversions_kept(text: str, expected: str):
@@ -198,6 +198,8 @@ async def test_metric_scores_spoken_date_as_correct():
         ("Confluence에 로그인할 수 없어요", "컨플루언스에 로그인할 수 없어요"),
         ("Slack으로 보내 주세요", "슬랙으로 보내 주세요"),
         ("Mac이 느려요", "맥이 느려요"),
+        ("Slack밖에 안 돼요", "슬랙밖에 안 돼요"),  # only Slack works
+        ("Zoom마저 끊겨요", "줌마저 끊겨요"),  # even Zoom drops
         ("데이터 독", "Datadog"),
         ("Adobe Creative Cloud", "어도비 크리에이티브 클라우드"),
         ("액티브 디렉터리", "Active Directory"),
@@ -234,3 +236,22 @@ def test_loanwords_latin_and_hangul_equivalent(a: str, b: str):
 def test_loanword_inside_a_longer_word_unchanged(text: str, expected: str):
     # Only whole words, or a word followed by a particle, are mapped.
     assert _ko(text) == expected
+
+
+@pytest.mark.parametrize(
+    "spoken,written",
+    [
+        ("A B C 하이픈 일 이 삼", "ABC-123"),
+        ("A B C 언더바 일 이 삼", "ABC_123"),
+        ("A B C 언더스코어 일 이 삼", "ABC_123"),
+        ("E M P 슬래시 삼 사 오", "EMP/345"),
+        ("A B C 골뱅이 일 이 삼", "ABC@123"),
+    ],
+)
+def test_spoken_symbol_matches_written_symbol(spoken: str, written: str):
+    assert _ko(spoken) == _ko(written)
+
+
+def test_code_only_symbol_kept_in_prose():
+    # 골뱅이 is also a dish (sea snail): replaced only next to a code.
+    assert _ko("골뱅이 무침 주세요") == "골뱅이 무침 주세요"

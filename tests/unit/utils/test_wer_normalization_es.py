@@ -15,7 +15,9 @@ def same(a: str, b: str) -> None:
     [
         ("A B C guion uno dos tres", "ABC-123"),
         ("A B C guión uno dos tres", "ABC-123"),
-        ("A B C barra 1 2 3", "A B C/1 2 3"),
+        ("A B C barra uno dos tres", "ABC/123"),
+        ("A B C diagonal uno dos tres", "ABC/123"),
+        ("A B C diagonal 1 2 3", "ABC/123"),
     ],
 )
 def test_spoken_symbol_matches_written_symbol(spoken, written):
@@ -26,13 +28,13 @@ def test_barra_is_kept_in_prose():
     assert "barra" in normalize_text("quiero una barra de pan", "es").split()
 
 
+def test_diagonal_is_kept_in_prose():
+    assert "diagonal" in normalize_text("cruza la calle en diagonal", "es").split()
+
+
 def test_letter_d_in_a_code_is_not_expanded_to_don():
     same("D 4", "D4")
 
 
 def test_verb_da_is_kept():
     assert normalize_text("me da igual", "es") == "me da igual"
-
-
-def test_abbreviated_don_still_expands():
-    same("D. Juan", "Don Juan")

@@ -159,6 +159,16 @@ def test_plan_examples(ref, hyp, strict, after, english):
         ("कैंपस", "campus"),
         # anusvara before फ stays n
         ("कंफर्मेशन", "confirmation"),
+        # candra e (ॅ) in loanwords
+        ("कॅमेरा", "camera"),
+        ("कॅम्पस", "campus"),
+        # ऋ and ृ are r plus a vowel
+        ("कृष्णा", "krishna"),
+        ("ऋषिकेश", "rishikesh"),
+        # gh is silent, or f after u
+        ("लाफ्टर", "laughter"),
+        ("रफली", "roughly"),
+        ("डॉटर", "daughter"),
     ],
 )
 def test_phonetic_match(ref_word, hyp_word):

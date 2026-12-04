@@ -68,6 +68,7 @@ _RE_LIST_COMMA = re.compile(r"(?<!\d),(?!\d)")
 # Drop leading zeros from multi-digit numbers so "02" (string output of
 # spelled-out "zero two") matches "2" (Fraction-parsed output of digit "02").
 _RE_LEADING_ZEROS = re.compile(r"\b0+(\d+)\b")
+_CJK_LANGUAGES = frozenset({"ja", "ko", "zh"})
 
 # Hyphen-joined word groups (e.g. "919-696-3901", "WZH-89B", "wishy-washy").
 # Concatenate the digit-bearing ones so the digit form matches Whisper's spelled-out
@@ -266,8 +267,10 @@ def normalize_text(text: str, language: str = "en") -> str:
         text = collapse_single_letters(text)
         text = collapse_single_digits(text)
         text = _RE_SPELLED_DASH.sub(" ", text)
-        if config is not None:
-            text = _replace_spoken_symbols(text, config.spoken_symbols, config.spoken_symbols_code_only)
+        # Spoken symbols come from the JSON config, or from the normalizer itself (ko).
+        symbols = config if config is not None else normalizer
+        if hasattr(symbols, "spoken_symbols"):
+            text = _replace_spoken_symbols(text, symbols.spoken_symbols, symbols.spoken_symbols_code_only)
         if config is not None and config.join_hyphenated_compounds:
             text = _normalize_hyphen_groups(text, True, _number_word_checker(config))
         else:
@@ -275,7 +278,10 @@ def normalize_text(text: str, language: str = "en") -> str:
         chunks = _RE_LIST_COMMA.split(text)
         normalized_chunks = [BASIC_TRANSFORMATIONS([normalizer(c)])[0] for c in chunks]
         text = " ".join(c for c in normalized_chunks if c)
-        text = _RE_LEADING_ZEROS.sub(r"\1", text)
+        # The CJK normalizers keep digits as written, so codes keep their leading zeros
+        # there (001 != 1, 010 phone prefix); the others parse "02" as 2 and need this.
+        if language.split("-")[0] not in _CJK_LANGUAGES:
+            text = _RE_LEADING_ZEROS.sub(r"\1", text)
         text = remove_space_between_numbers_and_suffix(text)
     except Exception:
         logger.exception(f"Error normalizing {text}.")

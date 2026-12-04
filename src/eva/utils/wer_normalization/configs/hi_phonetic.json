@@ -12,14 +12,16 @@
   "sign_keys": {"ः": "h"},
   "nasal_signs": "ंँ",
   "labials": "पबभम",
-  "vowels": "अआइईउऊएऐओऔऑािीुूेैोौॉॅृ",
+  "vowels": "अआइईउऊएऐओऔऑऍऎऒािीुूेैोौॉॅॆॊृ",
+  "vocalic_r": "ऋृ",
   "inherent_vowel": true,
   "virama": "्",
   "nukta": "़",
   "first_vowel": {
     "ा": "ao", "आ": "ao", "ि": "iey", "ी": "iey", "इ": "iey", "ई": "iey",
     "ु": "uo", "ू": "uo", "उ": "uo", "ऊ": "uo", "े": "eai", "ए": "eai",
-    "ै": "ae", "ऐ": "ae", "ो": "o", "ओ": "o", "ौ": "oa", "औ": "oa", "ॉ": "oa", "ऑ": "oa"
+    "ै": "ae", "ऐ": "ae", "ो": "o", "ओ": "o", "ौ": "oa", "औ": "oa", "ॉ": "oa", "ऑ": "oa",
+    "ॅ": "ae", "ऍ": "ae", "ॆ": "e", "ऎ": "e", "ॊ": "o", "ऒ": "o", "ृ": "iu", "ऋ": "iu"
   },
   "first_vowel_any": "अ",
   "first_vowel_glides": [{"vowels": "आा", "before": "इय", "adds": "iy"}],

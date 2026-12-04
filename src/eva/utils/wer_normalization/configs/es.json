@@ -502,8 +502,7 @@
     "\\bdr\\b": "doctor",
     "\\bdra\\b": "doctora",
     "\\bprof\\b": "profesor",
-    "\\bprofa\\b": "profesora",
-    "\\bd\\.(?=\\s+[^\\W\\d_]{2})": "don"
+    "\\bprofa\\b": "profesora"
   },
   "strip_space_before_apostrophe": false,
   "ordinal_suffix_pattern": "",
@@ -525,6 +524,7 @@
   "spoken_symbols_code_only": {
     "guion": "-",
     "guión": "-",
-    "barra": "/"
+    "barra": "/",
+    "diagonal": "/"
   }
 }

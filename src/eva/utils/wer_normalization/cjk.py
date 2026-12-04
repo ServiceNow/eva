@@ -89,11 +89,14 @@ _JP_LARGE: dict[str, int] = {"万": 10_000, "億": 100_000_000, "兆": 1_000_000
 _JP_NUM_RE = re.compile(r"[〇零一二三四五六七八九十百千万億兆]+")
 _JP_PUNCT_RE = re.compile(r"[。、・「」『』【】〔〕〈〉《》〜～！？…—―]")
 _RE_ANY_WHITESPACE = re.compile(r"\s+")
+# Hesitation sounds only, which an STT often leaves out. Words that carry meaning
+# stay, so dropping or mishearing them counts: あの ("that"), まあ ("well"),
+# そうですね, うん ("yes"), ねえ, and discourse words such as だから or ちょっと.
 # Fillers only match at the start of a word (not after kana or kanji), so
 # that んと in なんとか / ほんとう is kept.
 _JP_FILLERS = re.compile(
     r"(?<![\u3041-\u3096\u30a1-\u30fa\u30fc\u4e00-\u9fff])"
-    r"(?:えーと|ええと|えー|あのー|あの|うーん|うん|ねー|ねえ|んーと|んー|んと|まあ|そうですね)"
+    r"(?:えーと|ええと|えー|あのー|うーん|んーと|んー|んと)"
 )
 
 
@@ -172,7 +175,6 @@ _JA_LOANWORDS = _LoanwordMapper("ja", _KATA, rf"[^{_KATA}]|$")
 # Katakana names of Latin letters, used when spelling codes.
 _JA_LETTER_NAMES: dict[str, str] = {
     "エー": "a",
-    "エイ": "a",
     "ビー": "b",
     "シー": "c",
     "ディー": "d",
@@ -183,9 +185,7 @@ _JA_LETTER_NAMES: dict[str, str] = {
     "エッチ": "h",
     "アイ": "i",
     "ジェー": "j",
-    "ジェイ": "j",
     "ケー": "k",
-    "ケイ": "k",
     "エル": "l",
     "エム": "m",
     "エヌ": "n",
@@ -203,7 +203,6 @@ _JA_LETTER_NAMES: dict[str, str] = {
     "ワイ": "y",
     "ゼット": "z",
     "ズィー": "z",
-    "ゼッド": "z",
 }
 # Katakana digit words: ゼロ and English number words.
 _JA_KATA_DIGITS: dict[str, str] = {
@@ -236,11 +235,26 @@ _JA_KANA_DIGITS: dict[str, str] = {
     "はち": "8",
     "きゅう": "9",
 }
-_JA_STRONG = {**_JA_LETTER_NAMES, **_JA_KATA_DIGITS}
+# Spoken symbols inside a spelled code (イー、エム、ピー、アンダーバー、さん = EMP_3).
+# Written symbols are dropped by the normalizer (EMP_3 -> emp3), so these are too.
+# They only count inside a code run, so ドット柄 or ハイフンでつなぐ are left alone.
+_JA_SYMBOL_NAMES: dict[str, str] = {
+    "ハイフン": "",
+    "アンダースコア": "",
+    "アンダーバー": "",
+    "スラッシュ": "",
+    "アットマーク": "",
+    "ドット": "",
+}
+_JA_STRONG = {**_JA_LETTER_NAMES, **_JA_KATA_DIGITS, **_JA_SYMBOL_NAMES}
 _JA_CODE_TOKEN = "|".join(sorted(list(_JA_STRONG) + list(_JA_KANA_DIGITS), key=len, reverse=True)) + "|[A-Za-z0-9]"
 _JA_CODE_SEP = "[、・,，\\s]"
+# の is also read as a hyphen in a code (イー、エム、ピー、の、さん = EMP-3).
+# It is a separator only between two code tokens, so it is dropped like a
+# written hyphen; it does not count as a separator for the hiragana-digit check.
+_JA_CODE_RUN_SEP = f"(?:{_JA_CODE_SEP}|の)"
 _JA_CODE_TOKEN_RE = re.compile(_JA_CODE_TOKEN)
-_JA_CODE_RUN_RE = re.compile(rf"(?:{_JA_CODE_TOKEN})(?:{_JA_CODE_SEP}*(?:{_JA_CODE_TOKEN}))+")
+_JA_CODE_RUN_RE = re.compile(rf"(?:{_JA_CODE_TOKEN})(?:{_JA_CODE_RUN_SEP}*(?:{_JA_CODE_TOKEN}))+")
 _JA_CODE_SEP_RE = re.compile(_JA_CODE_SEP)
 _JA_KATA_RE = re.compile(f"[{_KATA}]")
 _JA_ZERO_RE = re.compile(rf"(?<![{_KATA}])ゼロ(?![{_KATA}])")
@@ -760,7 +774,7 @@ _KO_FILLERS = re.compile(r"(?<![가-힣])(?:음+|어+|그러니까|그냥|뭐)(?
 # Particles and endings that may follow a Hangul loanword (슬랙으로, 시카고행,
 # 아이디입니다); one or two of them, then the end of the word.
 _KO_LOANWORD_PARTICLE = (
-    r"(?:입니다|이에요|예요|이요|에서|에게|으로|부터|까지|이나|이랑|하고|처럼|보다|"
+    r"(?:입니다|이에요|예요|이요|에서|에게|으로|부터|까지|이나|이랑|하고|처럼|보다|마다|밖에|조차|마저|"
     r"은|는|이|가|을|를|에|께|로|와|과|의|도|만|나|랑|행|요)"
 )
 # Product, system, place and insurer names in the scenarios, mapped to one
@@ -793,6 +807,12 @@ class KoreanTextNormalizer(BaseTextNormalizer):
     8. Join a number and its counter (20 살 → 20살) and adjacent digit groups
     9. Collapse whitespace (word spaces are kept)
     """
+
+    # Spoken punctuation in spelled IDs, applied by ``normalize_text`` as for the
+    # JSON-configured languages (A B C 하이픈 일 이 삼 = ABC-123). 골뱅이 is also a
+    # dish, so it is replaced only next to a code.
+    spoken_symbols = {"하이픈": "-", "대시": "-", "언더스코어": "_", "언더바": "_", "슬래시": "/", "닷": "."}
+    spoken_symbols_code_only = {"골뱅이": "@"}
 
     def __init__(self, ignore_patterns: str = ""):
         self._ignore_patterns = ignore_patterns or _KO_FILLERS.pattern

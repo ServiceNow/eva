@@ -20,13 +20,17 @@ def _ja(s: str) -> str:
 @pytest.mark.parametrize(
     "spoken,written",
     [
+        # The first value is the intended text (written by the user simulator and read
+        # by the TTS), so it may use ・ although it is not heard; 、 is the usual form.
         # katakana letter names vs Latin letters in spelled codes
         ("イー・エム・ピー", "EMP"),
-        ("イー、ピー、エックス、ワイ、イー、ケイ", "EPXYEK"),
+        ("イー、エム、ピー", "EMP"),
+        ("イー、ピー、エックス、ワイ、イー、ケー", "EPXYEK"),
         ("ワイ、ピー、さん、ジー、ブイ、キュー", "YP3GVQ"),
         ("ディーシー", "DC"),
         ("イーエム", "EM"),
         ("イー・エム・ピー、さん", "EMP3"),
+        ("イー、エム、ピー、さん", "EMP3"),
         ("社員番号はイー、エム、ピー、ゼロ、ゼロ、さん、です", "社員番号はEMP003です"),
         ("ブイピーエヌに接続できません", "VPNに接続できません"),
         # digit sequences, ゼロ / 零 / れい
@@ -34,11 +38,24 @@ def _ja(s: str) -> str:
         ("ゼロ", "0"),
         ("零", "0"),
         ("いち、に、さん", "123"),
-        ("ゼロ、れい、いち", "001"),
+        # one reading of 0 per number, as a speaker would say it
+        ("ゼロ、ゼロ、いち", "001"),
+        ("れい、れい、いち", "001"),
+        ("まる、まる、いち", "001"),
         # English digits in katakana
         ("ワン、ツー、スリー", "123"),
         ("エー、スリー", "A3"),
-        ("スリー、ゼロ", "三〇"),
+        # 〇 is read まる; ０ is a full-width zero
+        ("スリー、まる", "三〇"),
+        ("スリー、ゼロ", "三０"),
+        # spoken symbols inside a code
+        ("イー、エム、ピー、アンダーバー、さん", "EMP_3"),
+        ("イー、エム、ピー、アンダースコア、さん", "EMP_3"),
+        ("イー、エム、ピー、ハイフン、さん", "EMP-3"),
+        ("エー、ビー、スラッシュ、いち", "AB/1"),
+        # の read as a hyphen inside a code
+        ("イー、エム、ピー、の、さん", "EMP-3"),
+        ("スリーのファイブ", "3-5"),
     ],
 )
 def test_codes(spoken: str, written: str):
@@ -61,11 +78,26 @@ def test_codes(spoken: str, written: str):
         "イーメール",
         "ワイシャツ",
         "アイスティー",
+        "ドット柄のシャツ",
+        "ハイフンでつなぐ",
     ],
 )
 def test_ordinary_words_not_turned_into_letters(text: str):
     out = _ja(text)
     assert not any(c.isascii() and c.isalnum() for c in out), out
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "ピーシーの電源",  # the PC's power supply
+        "ブイピーエヌのパスワード",  # the VPN password
+        "わたしのピーシー",  # my PC
+        "ピーシーのさんばん",  # PC number three
+    ],
+)
+def test_possessive_no_after_a_code_is_kept(text: str):
+    assert "の" in _ja(text)
 
 
 @pytest.mark.parametrize(
@@ -123,8 +155,8 @@ def test_spelling_variants_equivalent(a: str, b: str):
         # medical / HR: insurers and states
         ("Mag Mutual", "マグミューチュアル"),
         ("MagMutual", "マグミューチュアル"),
-        ("Coverys", "カバリーズ"),
-        ("ペンシルバニア", "Pennsylvania"),
+        ("Coverys", "カバリズ"),
+        ("ペンシルベニア", "Pennsylvania"),
         ("North Carolina", "ノースカロライナ"),
     ],
 )
@@ -195,3 +227,23 @@ async def test_metric_still_counts_a_real_error():
     )
     result = await metric.compute(ctx)
     assert result.details["cer"] > 0.0
+
+
+@pytest.mark.parametrize("a,b", [("ゼロ、ゼロ、いち", "1"), ("001", "1"), ("〇九〇", "90")])
+def test_leading_zeros_are_kept(a: str, b: str):
+    # 001 and 1 are different codes; 090 is a phone prefix.
+    assert _ja(a) != _ja(b)
+
+
+@pytest.mark.parametrize(
+    "text,word",
+    [
+        ("あの人に聞きます", "あの"),
+        ("まあまあです", "まあ"),
+        ("うん、そうです", "うん"),
+        ("そうですね、大丈夫です", "そうですね"),
+    ],
+)
+def test_words_that_carry_meaning_are_kept(text: str, word: str):
+    # Only hesitation sounds are removed as fillers.
+    assert word in _ja(text)
