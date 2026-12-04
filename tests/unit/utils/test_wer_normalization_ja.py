@@ -53,6 +53,9 @@ def _ja(s: str) -> str:
         ("イー、エム、ピー、アンダースコア、さん", "EMP_3"),
         ("イー、エム、ピー、ハイフン、さん", "EMP-3"),
         ("エー、ビー、スラッシュ、いち", "AB/1"),
+        # の read as a hyphen inside a code
+        ("イー、エム、ピー、の、さん", "EMP-3"),
+        ("スリーのファイブ", "3-5"),
     ],
 )
 def test_codes(spoken: str, written: str):
@@ -82,6 +85,19 @@ def test_codes(spoken: str, written: str):
 def test_ordinary_words_not_turned_into_letters(text: str):
     out = _ja(text)
     assert not any(c.isascii() and c.isalnum() for c in out), out
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "ピーシーの電源",  # the PC's power supply
+        "ブイピーエヌのパスワード",  # the VPN password
+        "わたしのピーシー",  # my PC
+        "ピーシーのさんばん",  # PC number three
+    ],
+)
+def test_possessive_no_after_a_code_is_kept(text: str):
+    assert "の" in _ja(text)
 
 
 @pytest.mark.parametrize(

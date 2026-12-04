@@ -249,8 +249,12 @@ _JA_SYMBOL_NAMES: dict[str, str] = {
 _JA_STRONG = {**_JA_LETTER_NAMES, **_JA_KATA_DIGITS, **_JA_SYMBOL_NAMES}
 _JA_CODE_TOKEN = "|".join(sorted(list(_JA_STRONG) + list(_JA_KANA_DIGITS), key=len, reverse=True)) + "|[A-Za-z0-9]"
 _JA_CODE_SEP = "[、・,，\\s]"
+# の is also read as a hyphen in a code (イー、エム、ピー、の、さん = EMP-3).
+# It is a separator only between two code tokens, so it is dropped like a
+# written hyphen; it does not count as a separator for the hiragana-digit check.
+_JA_CODE_RUN_SEP = f"(?:{_JA_CODE_SEP}|の)"
 _JA_CODE_TOKEN_RE = re.compile(_JA_CODE_TOKEN)
-_JA_CODE_RUN_RE = re.compile(rf"(?:{_JA_CODE_TOKEN})(?:{_JA_CODE_SEP}*(?:{_JA_CODE_TOKEN}))+")
+_JA_CODE_RUN_RE = re.compile(rf"(?:{_JA_CODE_TOKEN})(?:{_JA_CODE_RUN_SEP}*(?:{_JA_CODE_TOKEN}))+")
 _JA_CODE_SEP_RE = re.compile(_JA_CODE_SEP)
 _JA_KATA_RE = re.compile(f"[{_KATA}]")
 _JA_ZERO_RE = re.compile(rf"(?<![{_KATA}])ゼロ(?![{_KATA}])")
