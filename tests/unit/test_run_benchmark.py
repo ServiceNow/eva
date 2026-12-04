@@ -12,7 +12,12 @@ from eva.models.results import RunResult
 from eva.run_benchmark import run_benchmark
 
 _MODEL_LIST = [{"model_name": "test", "litellm_params": {"model": "test"}}]
-_BASE_ENV = {"EVA_MODEL_LIST": json.dumps(_MODEL_LIST)}
+_BASE_ENV = {
+    "EVA_MODEL_LIST": json.dumps(_MODEL_LIST),
+    # The default (cascade) user simulator requires these keys.
+    "ELEVENLABS_API_KEY": "test_key",
+    "CARTESIA_API_KEY": "test_key",
+}
 
 
 def _make_config(tmp_path: Path, **overrides) -> RunConfig:
