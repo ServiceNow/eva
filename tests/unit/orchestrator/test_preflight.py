@@ -21,7 +21,13 @@ from eva.orchestrator.preflight import (
 
 _MODEL_LIST = [{"model_name": "test-model", "litellm_params": {"model": "test"}}]
 # Preserve PATH so pydub's lazy ffmpeg lookup doesn't KeyError under clear=True.
-_BASE_ENV = {"EVA_MODEL_LIST": json.dumps(_MODEL_LIST), "PATH": os.environ.get("PATH", "")}
+_BASE_ENV = {
+    "EVA_MODEL_LIST": json.dumps(_MODEL_LIST),
+    "PATH": os.environ.get("PATH", ""),
+    # The default (cascade) user simulator requires these keys.
+    "ELEVENLABS_API_KEY": "test_key",
+    "CARTESIA_API_KEY": "test_key",
+}
 
 
 class _GoodTTS(TTSService):
@@ -53,6 +59,7 @@ def _cascade_config(tmp_path) -> RunConfig:
                 stt_params={"api_key": "k", "model": "nova-2", "alias": "deepgram-prod"},
                 tts_params={"api_key": "k", "model": "sonic"},
             ),
+            user_simulator={"provider": "elevenlabs"},  # keep the probe set to the assistant's models
             output_dir=tmp_path / "out",
             run_id="r",
         )
@@ -113,6 +120,7 @@ async def test_s2s_is_skipped(tmp_path):
         cfg = RunConfig(
             model=ModelConfig(s2s="gpt-realtime", s2s_params={"api_key": "k", "model": "gpt-realtime"}),
             framework="openai_realtime",
+            user_simulator={"provider": "elevenlabs"},  # keep the probe set to the assistant's models
             output_dir=tmp_path / "out",
             run_id="r",
         )

@@ -1328,3 +1328,24 @@ def test_config_accepts_a_comma_separated_sound_list(value, expected):
 def test_config_rejects_the_barge_in_opener_as_a_sound(value):
     with pytest.raises(ValidationError, match="barge_in_opener"):
         CascadeSimulatorConfig(model="gpt-test", stt="elevenlabs", back_channel=value)
+
+
+def test_system_prompt_reuses_the_loaded_prompt_files(tmp_path, monkeypatch):
+    """The prompt is rebuilt every caller turn; a fresh PromptManager would re-parse the YAML on the shared loop."""
+    from eva.utils import prompt_manager
+
+    loads = []
+    original = prompt_manager.PromptManager._load_prompts
+
+    def counting_load(self):
+        loads.append(1)
+        original(self)
+
+    monkeypatch.setattr(prompt_manager.PromptManager, "_load_prompts", counting_load)
+    monkeypatch.setattr(prompt_manager, "_prompt_manager", None)
+
+    sim = _simulator(tmp_path)
+    prompts = [sim._build_prompt() for _ in range(3)]
+
+    assert len(set(prompts)) == 1
+    assert len(loads) == 1

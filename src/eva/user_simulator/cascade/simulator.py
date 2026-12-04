@@ -13,7 +13,7 @@ from pathlib import Path
 from typing import Any
 
 from eva.assistant.services.llm import LiteLLMClient
-from eva.models.config import CascadeSimulatorConfig, PerturbationConfig
+from eva.models.config import PERSONA_GENDER, CascadeSimulatorConfig, PerturbationConfig, gender_word
 from eva.models.results import BackChannel
 from eva.user_simulator.audio_bridge import BotToBotAudioBridge
 from eva.user_simulator.base import AbstractUserSimulator
@@ -24,6 +24,7 @@ from eva.user_simulator.cascade.stt import create_caller_stt
 from eva.user_simulator.cascade.tts import CALLER_SPEED, TTS_SAMPLE_RATE, CartesiaStreamingTTS
 from eva.utils import router
 from eva.utils.logging import get_logger
+from eva.utils.prompt_manager import get_prompt_manager
 
 logger = get_logger(__name__)
 
@@ -80,8 +81,6 @@ language. Start directly with what you need to say in the language of the conver
 You are still the caller, never the agent: say only what the caller needs to correct or ask, in a sentence \
 or two. Do not finish, repeat or summarize the agent's cut-off line (their code, number, list or \
 sentence), and do not take over the agent's job of explaining, summarizing or confirming."""
-
-_PERSONA_GENDER = {1: "F", 2: "M"}
 
 
 @dataclass
@@ -211,7 +210,7 @@ class CascadeUserSimulator(AbstractUserSimulator):
         self._system_prompt: str | None = None
         self._kept_listening = 0
         self._interruptor = DecisionsInterruptor(simulator_config.interruption_model)
-        gender = _PERSONA_GENDER.get(self.persona_config.get("user_persona_id"), "F")
+        gender = self.caller_gender
         self._opener_phrases = PhraseCache.from_bank(OPENER_SOUND, language, gender)
         self._sounds = [
             Sound(name, PhraseCache.from_bank(name, language, gender))
@@ -234,11 +233,20 @@ class CascadeUserSimulator(AbstractUserSimulator):
         """Caller replies so far (regular or barge-in): each one ends an agent turn."""
 
     @property
+    def caller_gender(self) -> str:
+        return PERSONA_GENDER.get(self.persona_config.get("user_persona_id"), "F")
+
+    @property
     def caller_voice(self) -> str:
-        gender = _PERSONA_GENDER.get(self.persona_config.get("user_persona_id"))
-        if gender == "M":
+        if self.caller_gender == "M":
             return self.simulator_config.male_voice
         return self.simulator_config.female_voice
+
+    def _build_prompt(self) -> str:
+        gender_instruction = get_prompt_manager().get_prompt(
+            "user_simulator.gender_instruction", gender_word=gender_word(self.caller_gender)
+        )
+        return super()._build_prompt() + "\n\n" + gender_instruction
 
     async def run_conversation(self) -> str:
         try:

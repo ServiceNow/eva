@@ -54,7 +54,9 @@ MODEL_LIST = [
     },
 ]
 
-_EVA_MODEL_LIST_ENV = {"EVA_MODEL_LIST": json.dumps(MODEL_LIST)}
+# The default (cascade) user simulator requires these keys when a RunConfig is built.
+_SIMULATOR_KEYS_ENV = {"ELEVENLABS_API_KEY": "test_key", "CARTESIA_API_KEY": "test_key"}
+_EVA_MODEL_LIST_ENV = {"EVA_MODEL_LIST": json.dumps(MODEL_LIST)} | _SIMULATOR_KEYS_ENV
 _BASE_ENV = _EVA_MODEL_LIST_ENV | {
     "EVA_MODEL__LLM": "gpt-5.2",
     "EVA_MODEL__STT": "deepgram",
@@ -80,13 +82,13 @@ def _config(
         assert env_file is not None, "Please pass `env_file=tmp_path / '.env'` along with `env_file_vars`."
         env_file.write_text("".join(f"{key}='{value}'\n" for key, value in env_file_vars.items()))
 
-    with patch.dict(os.environ, {"PATH": os.environ["PATH"]} | (env_vars or {}), clear=True):
+    with patch.dict(os.environ, {"PATH": os.environ["PATH"]} | _SIMULATOR_KEYS_ENV | (env_vars or {}), clear=True):
         return RunConfig(_env_file=env_file, _cli_parse_args=cli_args, **kwargs)
 
 
 def _load_json_into_runconfig(json_str: str) -> RunConfig:
     """Load RunConfig from JSON with isolated environment (no real env vars)."""
-    with patch.dict(os.environ, {"PATH": os.environ["PATH"]}, clear=True):
+    with patch.dict(os.environ, {"PATH": os.environ["PATH"]} | _SIMULATOR_KEYS_ENV, clear=True):
         return RunConfig.model_validate_json(json_str)
 
 
@@ -820,11 +822,18 @@ class TestTurnStrategyConfig:
 
 
 class TestSelfEndpointingSTTAutowire:
-    def test_cartesia_forces_external_and_no_vad(self):
+    def test_cartesia_defaults_to_external_start_external_stop_and_no_vad(self):
+        # ink-2's own turn.start opens the user turn. A phantom one (trailing audio, no words) can
+        # cancel an in-flight query; the agent processor re-runs it when the turn closes empty (#561).
         m = ModelConfig(stt="cartesia", llm="gpt-5.2")
         assert m.turn_start_strategy == "external"
         assert m.turn_stop_strategy == "external"
         assert m.vad == "none"
+
+    def test_explicit_transcription_start_is_overridden(self):
+        # 'transcription' start needs the uninterruptible-final workaround, which was removed.
+        m = ModelConfig(stt="cartesia", llm="gpt-5.2", turn_start_strategy="transcription")
+        assert m.turn_start_strategy == "external"
 
     def test_conflicting_user_values_are_overridden(self):
         m = ModelConfig(

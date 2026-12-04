@@ -75,7 +75,7 @@ The CASCADE pipeline exposes three optional latency levers. They are off or unse
 | Flag | Values | Effect |
 |------|--------|--------|
 | `EVA_MODEL__PRE_TOOL_SPEECH` | `off` / `auto` | Ask the model to speak a brief lead-in before running a tool. The lead-in is model-generated, not templated. |
-| `EVA_MODEL__LLM_STREAMING` | `true` / `false` | Stream Chat Completions output to TTS sentence-by-sentence. Responses API deployments warn and use non-streaming completion. |
+| `EVA_MODEL__LLM_STREAMING` | `true` / `false` | Stream LLM output to TTS sentence-by-sentence. |
 | `EVA_MODEL__PARALLEL_TOOL_CALLS` | unset / `true` / `false` | Forward the provider's `parallel_tool_calls` setting when tools are present. Leave unset for provider defaults; set `false` to match the ElevenAgents assistant config. |
 
 Streaming still records one assistant audit entry per completed turn. If streaming is interrupted after speech starts, the spoken prefix is recorded so scored transcripts match emitted audio.
@@ -124,9 +124,8 @@ The table below lists the API-hosted models used as a judge.
 
 | Model ID                                    | Provider    | Type | Parameters                  |
 |---------------------------------------------|-------------|------|-----------------------------|
-| gpt-5.2                                     | OpenAI      | LLM  | reasoning: default          |
-| gemini-3-flash-preview                      | Google      | LLM  | reasoning: default          |
-| us.anthropic.claude-opus-4-6-v1             | AWS Bedrock | LLM  | reasoning: default          |
+| gpt-5.2                                     | OpenAI      | LLM  | reasoning: medium (faithfulness, user behavioral fidelity), none (other metrics) |
+| gemini-3.8-flash                            | Google      | LLM  | reasoning: minimal |
 
 
 

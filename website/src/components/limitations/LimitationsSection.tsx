@@ -40,7 +40,22 @@ const limitations = [
   },
 ];
 
-const futurePlans = [
+interface RoadmapGroup {
+  category: string;
+  items: { title: string; description: string; comingSoon?: boolean }[];
+}
+
+const futurePlans: RoadmapGroup[] = [
+  {
+    category: 'Simulation',
+    items: [
+      {
+        title: 'Realistic Conditions by Default',
+        comingSoon: true,
+        description: 'Making the more challenging, realistic conditions already available in EVA-Bench, such as background noise, accents and user personas, along with the newly added user interruptions and backchanneling, the default for voice-agent evaluations.',
+      },
+    ],
+  },
   {
     category: 'Metrics',
     items: [
@@ -51,33 +66,6 @@ const futurePlans = [
       {
         title: 'Emotion & Affect',
         description: 'Evaluating whether agents respond appropriately to user distress — both in content and vocal tone.',
-      },
-    ],
-  },
-{
-    category: 'Framework',
-    items: [
-      {
-        title: 'User Simulator Options',
-        description: 'Introduce additional options for the user simulator, including open-source model support for greater flexibility and ease of adoption.',
-      },
-    ],
-  },
-  {
-    category: 'Simulation',
-    items: [
-      {
-        title: 'Expand to Multilingual',
-        description: 'Extend the existing CSM, ITSM, and HR domains beyond English by translating scenarios into additional languages with localized entities and pairing them with multilingual user-simulator voices.',
-      },
-    ],
-  },
-  {
-    category: 'Extended Leaderboard',
-    items: [
-      {
-        title: 'Extended Leaderboard',
-        description: 'We continue to expand the leaderboard with more cascade and audio-native systems. ElevenAgent, OpenAI Realtime, Gemini Live, and Cartesia Managed Agents are already integrated; next additions include Deepgram Voice Agent and additional speech-to-speech systems.',
       },
     ],
   },
@@ -151,6 +139,11 @@ export function LimitationsSection() {
                 <div key={`${group.category}-${i}`} className={`rounded-xl border ${c.border} ${c.bg} p-5 flex flex-col`}>
                   <div className="flex items-center gap-2 mb-2">
                     <span className={`text-[10px] font-semibold uppercase tracking-wider px-2 py-0.5 rounded-full ${c.badge} ${c.text} border ${c.badgeBorder}`}>{group.category}</span>
+                    {item.comingSoon && (
+                      <span className="ml-auto text-[10px] font-semibold uppercase tracking-wider px-2 py-0.5 rounded-full bg-emerald-500/10 text-emerald-400 border border-emerald-500/20">
+                        Coming soon
+                      </span>
+                    )}
                   </div>
                   <div className="text-sm font-semibold text-text-primary mb-1.5">{item.title}</div>
                   <p className="text-sm text-text-secondary leading-relaxed flex-1">{item.description}</p>
