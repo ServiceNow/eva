@@ -762,7 +762,7 @@ _KO_FILLERS = re.compile(r"(?<![가-힣])(?:음+|어+|그러니까|그냥|뭐)(?
 # Particles and endings that may follow a Hangul loanword (슬랙으로, 시카고행,
 # 아이디입니다); one or two of them, then the end of the word.
 _KO_LOANWORD_PARTICLE = (
-    r"(?:입니다|이에요|예요|이요|에서|에게|으로|부터|까지|이나|이랑|하고|처럼|보다|"
+    r"(?:입니다|이에요|예요|이요|에서|에게|으로|부터|까지|이나|이랑|하고|처럼|보다|마다|밖에|조차|마저|"
     r"은|는|이|가|을|를|에|께|로|와|과|의|도|만|나|랑|행|요)"
 )
 # Product, system, place and insurer names in the scenarios, mapped to one

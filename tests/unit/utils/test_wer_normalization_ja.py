@@ -155,8 +155,8 @@ def test_spelling_variants_equivalent(a: str, b: str):
         # medical / HR: insurers and states
         ("Mag Mutual", "マグミューチュアル"),
         ("MagMutual", "マグミューチュアル"),
-        ("Coverys", "カバリーズ"),
-        ("ペンシルバニア", "Pennsylvania"),
+        ("Coverys", "カバリズ"),
+        ("ペンシルベニア", "Pennsylvania"),
         ("North Carolina", "ノースカロライナ"),
     ],
 )

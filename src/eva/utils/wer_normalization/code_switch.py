@@ -53,15 +53,19 @@ _DEVANAGARI_KEY = {
     "त": "t", "थ": "t", "द": "d", "ध": "d", "न": "n",
     "प": "p", "फ": "f", "ब": "b", "भ": "b", "म": "m",
     "र": "r", "ल": "l", "व": "w", "श": "S", "ष": "S", "स": "s", "ह": "h",
-    "ं": "n", "ँ": "n", "ः": "h", "ृ": "r",
+    "ं": "n", "ँ": "n", "ः": "h",
 }  # fmt: skip
+# ऋ and its sign ृ are a consonant and a vowel: r, then a vowel (कृपया = krpy, ऋषि = rS).
+_VOCALIC_R = frozenset("ऋृ")
 # Anusvara / chandrabindu take the place of the next consonant: m before a
-# labial (नंबर = number), n otherwise (अंत, कंफर्म = confirm).
+# labial (नंबर = number), n otherwise (अंत, कंफर्म = confirm), and n at the end
+# of a word (मैं). devanagari_key looks at the next letter; the "n" in
+# _DEVANAGARI_KEY is not used for them.
 _LABIALS = frozenset("पबभम")
 # English spellings, longest first; c, g and s are handled separately.
 _LATIN_KEY = [
     ("tion", "Sn"), ("sion", "Sn"), ("sch", "sk"), ("tch", "C"), ("dge", "j"),
-    ("sh", "S"), ("ch", "C"), ("ph", "f"), ("th", "t"), ("ck", "k"), ("gh", ""), ("wh", "w"), ("qu", "kw"),
+    ("sh", "S"), ("ch", "C"), ("ph", "f"), ("th", "t"), ("ck", "k"), ("wh", "w"), ("qu", "kw"),
     ("x", "ks"), ("q", "k"), ("v", "w"), ("z", "j"),
 ]  # fmt: skip
 _RE_LATIN_WORD = regex.compile(r"[a-z]+")
@@ -84,7 +88,8 @@ _PHONETIC_STOPLIST = frozenset(
 MIN_KEY_CONSONANTS = 3
 
 # A vowel sign or independent vowel separates two consonants in the key.
-_DEVANAGARI_VOWELS = frozenset("अआइईउऊएऐओऔऑािीुूेैोौॉॅृ")
+# ॅ / ऍ (candra e) and ॆ ऎ ॊ ऒ (short e, short o) appear in loanwords (कॅमेरा).
+_DEVANAGARI_VOWELS = frozenset("अआइईउऊएऐओऔऑऍऎऒािीुूेैोौॉॅॆॊृ")
 
 
 def _dedupe(parts: list[str]) -> str:
@@ -106,6 +111,8 @@ def devanagari_key(word: str) -> str:
     for i, ch in enumerate(word):
         if ch in "ंँ":
             parts.append("m" if word[i + 1 : i + 2] in _LABIALS else "n")
+        elif ch in _VOCALIC_R:
+            parts += ["r", "|"]
         elif ch in _DEVANAGARI_VOWELS:
             parts.append("|")
         elif ch in _DEVANAGARI_KEY:
@@ -133,7 +140,11 @@ def latin_keys(word: str) -> set[str]:
                 break
         else:
             ch, prev, nxt = word[i], word[i - 1 : i], word[i + 1 : i + 2]
-            if ch == "c":
+            if ch == "g" and nxt == "h":
+                # gh is silent (night, caught), or f after u (laughter, roughly)
+                options = ("", "f") if prev == "u" else ("",)
+                i += 1
+            elif ch == "c":
                 options = ("s",) if nxt in ("e", "i", "y") else ("k",)
             elif ch == "g" and nxt in ("e", "i", "y"):
                 options = ("g", "j")
@@ -154,6 +165,7 @@ _FIRST_VOWEL = {
     "ा": "ao", "आ": "ao", "ि": "iey", "ी": "iey", "इ": "iey", "ई": "iey",
     "ु": "uo", "ू": "uo", "उ": "uo", "ऊ": "uo", "े": "eai", "ए": "eai",
     "ै": "ae", "ऐ": "ae", "ो": "o", "ओ": "o", "ौ": "oa", "औ": "oa", "ॉ": "oa", "ऑ": "oa",
+    "ॅ": "ae", "ऍ": "ae", "ॆ": "e", "ऎ": "e", "ॊ": "o", "ऒ": "o", "ृ": "iu", "ऋ": "iu",
 }  # fmt: skip
 _RE_LATIN_VOWEL_GROUP = regex.compile(r"[aeiouy]+")
 

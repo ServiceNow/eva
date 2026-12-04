@@ -198,6 +198,8 @@ async def test_metric_scores_spoken_date_as_correct():
         ("Confluence에 로그인할 수 없어요", "컨플루언스에 로그인할 수 없어요"),
         ("Slack으로 보내 주세요", "슬랙으로 보내 주세요"),
         ("Mac이 느려요", "맥이 느려요"),
+        ("Slack밖에 안 돼요", "슬랙밖에 안 돼요"),  # only Slack works
+        ("Zoom마저 끊겨요", "줌마저 끊겨요"),  # even Zoom drops
         ("데이터 독", "Datadog"),
         ("Adobe Creative Cloud", "어도비 크리에이티브 클라우드"),
         ("액티브 디렉터리", "Active Directory"),
