@@ -7,7 +7,7 @@
   },
   "ConcisenessJudgeMetric": {
     "name": "conciseness",
-    "prompt_hash": "a77bed85d2d7",
+    "prompt_hash": "d5f0a562408e",
     "source_hash": "89f5acbc86da",
     "version": "v0.3"
   },
@@ -19,7 +19,7 @@
   },
   "ConversationProgressionJudgeMetric": {
     "name": "conversation_progression",
-    "prompt_hash": "9604668bb188",
+    "prompt_hash": "586674d9ad07",
     "source_hash": "fb656a937c9c",
     "version": "v0.4"
   },
@@ -62,13 +62,13 @@
   "SpeechFidelityMetric": {
     "name": "agent_speech_fidelity",
     "prompt_hash": "0ad14ef1e4a7",
-    "source_hash": "ff79064aee11",
+    "source_hash": "cac75cb26411",
     "version": "v0.5"
   },
   "TTSFidelityMetric": {
     "name": "tts_fidelity",
     "prompt_hash": "334261014777",
-    "source_hash": "f8b743193d5b",
+    "source_hash": "3c35a259ca81",
     "version": "v0.4"
   },
   "TaskCompletion": {
@@ -104,7 +104,7 @@
   "UserSpeechFidelityMetric": {
     "name": "user_speech_fidelity",
     "prompt_hash": "aad0fd8e228d",
-    "source_hash": "6a960daa436c",
+    "source_hash": "f5dc08203046",
     "version": "v0.3"
   }
 }
