@@ -5,7 +5,7 @@
 
 fr: |
   **Backchannels: not redundant_statements, does not lower the rating:**
-  - Repeating short backchannels such as "Oui", "D'accord", "Hm-hm", "Je vois", "Ah bon", "OK" across turns. Québec French also uses "OK parfait" and "C'est beau". They carry no information.
+  - Repeating short backchannels such as "Oui", "D'accord", "Hm-hm", "Je vois", "Ah bon", "OK" across turns. They carry no information.
 
 de: |
   **Backchannels: not redundant_statements, does not lower the rating:**

@@ -12,7 +12,7 @@ fr: |
   - Québec service register is often warmer than European French, e.g. "Excellent, Lucien !", "Ça me fait plaisir", "Pas de problème", "Je suis là pour vous aider".
 
   **Backchannels: not filler, do not flag verbosity_or_filler for:**
-  - Short backchannels while the user is speaking or before a reply, such as "Oui", "D'accord", "Hm-hm", "Je vois", "Ah bon", "OK", including a turn that consists only of one. Québec French also uses "OK parfait" and "C'est beau".
+  - Short backchannels while the user is speaking or before a reply, such as "Oui", "D'accord", "Hm-hm", "Je vois", "Ah bon", "OK", including a turn that consists only of one.
 
 de: |
   **Cultural-norms exception: not filler, do not flag verbosity_or_filler for:**
