@@ -449,6 +449,9 @@ class PhonicAssistantServer(AbstractAssistantServer):
                                 # Forwarding it keeps the user simulator from ever detecting the
                                 # end of assistant audio, so drop it (sync padding keeps the
                                 # recorded tracks aligned).
+                                # TODO: quiet but non-zero audio after speech is still forwarded and counted
+                                # as agent speech; report it with SpeechTailRecorder (eva.assistant.speech_tail)
+                                # as openai_live_server does, so the metrics take it off audio_end.
                                 if not any(pcm_24k):
                                     _dropped_silence_bytes += len(pcm_24k)
                                     continue

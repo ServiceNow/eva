@@ -1,7 +1,6 @@
 """Voice agent log processing utilities."""
 
 import copy
-import itertools
 import json
 from enum import StrEnum
 from pathlib import Path
@@ -319,23 +318,43 @@ def get_entry_for_audit_log(event: dict, turn_id: int) -> dict:
     return {}
 
 
-def group_consecutive_turns(turns: list[dict]) -> list[dict]:
+MERGE_MAX_GAP_MS = 3000
+
+
+def group_consecutive_turns(turns: list[dict], max_gap_ms: float = MERGE_MAX_GAP_MS) -> list[dict]:
     """Group consecutive turns of the same role *and* turn_id into a single turn.
 
-    Entries at different turn_ids are never merged, even if they share the same role.
+    Entries at different turn_ids are never merged, even if they share the same role. Entries tagged
+    ``backchannel`` are never merged with a neighbor, and neither are assistant entries more than
+    ``max_gap_ms`` apart (separate utterances, so a label on one does not apply to the other). User
+    entries are STT chunks of one utterance and merge regardless of gap.
     Preserves entries without role field (tool calls, tool responses, etc.).
     """
-    grouped = []
-    for key, group in itertools.groupby(turns, key=lambda turn: (turn.get("role"), turn.get("turn_id"))):
-        role, _ = key
-        if role in ("user", "assistant"):
-            group_tuple = tuple(group)
-            first_turn = group_tuple[0].copy()
-            first_turn["content"] = " ".join(content for turn in group_tuple if (content := turn.get("content")))
-            grouped.append(first_turn)
+    grouped: list[dict] = []
+    last: dict | None = None  # last raw entry folded into grouped[-1]
+    for turn in turns:
+        role = turn.get("role")
+        if (
+            role in ("user", "assistant")
+            and last is not None
+            and (last.get("role"), last.get("turn_id")) == (role, turn.get("turn_id"))
+            and not last.get("backchannel")
+            and not turn.get("backchannel")
+            and not (role == "assistant" and _entries_far_apart(last, turn, max_gap_ms))
+        ):
+            if content := turn.get("content"):
+                grouped[-1]["content"] = (
+                    f"{grouped[-1]['content']} {content}" if grouped[-1].get("content") else content
+                )
         else:
-            grouped.extend(group)
+            grouped.append(turn.copy() if role in ("user", "assistant") else turn)
+        last = turn
     return grouped
+
+
+def _entries_far_apart(a: dict, b: dict, max_gap_ms: float) -> bool:
+    ta, tb = a.get("timestamp"), b.get("timestamp")
+    return ta is not None and tb is not None and tb - ta > max_gap_ms
 
 
 def extract_tool_params_and_responses(
