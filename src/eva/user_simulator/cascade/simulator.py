@@ -209,7 +209,9 @@ class CascadeUserSimulator(AbstractUserSimulator):
         self._history: list[dict[str, str]] = []
         self._system_prompt: str | None = None
         self._kept_listening = 0
-        self._interruptor = DecisionsInterruptor(simulator_config.interruption_model)
+        self._interruptor = (
+            DecisionsInterruptor(simulator_config.interruption_model) if simulator_config.interruptions else None
+        )
         gender = self.caller_gender
         self._opener_phrases = PhraseCache.from_bank(OPENER_SOUND, language, gender)
         self._sounds = [
@@ -278,7 +280,7 @@ class CascadeUserSimulator(AbstractUserSimulator):
         try:
             await self._stt.start()
             await self._tts.warm_up(self.caller_voice, connections=TTS_WARM_CONNECTIONS)
-            if self.simulator_config.interruptions:
+            if self._interruptor is not None:
                 await self._interruptor.warm_up(self._decision_goal(), connections=DECISION_WARM_CONNECTIONS)
                 # At the barge-in speed: callers speed up when they cut in.
                 await self._opener_phrases.render(self._tts, self.caller_voice, speed=CALLER_SPEED)
@@ -330,7 +332,8 @@ class CascadeUserSimulator(AbstractUserSimulator):
                     await task
             await self._stt.stop()
             await self._tts.close()
-            await self._interruptor.close()
+            if self._interruptor is not None:
+                await self._interruptor.close()
             await self._audio_interface.stop_async()
             self._save_clean_user_audio(TTS_SAMPLE_RATE)
 
@@ -598,6 +601,8 @@ class CascadeUserSimulator(AbstractUserSimulator):
                 last_text = text
                 for sound in self._sounds:
                     sound.updates += 1
+                # TODO: updates are not a language- or provider-neutral unit (delta granularity differs between
+                # STT providers and scripts), so the update-based thresholds below shift with both.
                 if self._caller_turns != turn:
                     turn, updates = self._caller_turns, 0
                 updates += 1
@@ -667,9 +672,12 @@ class CascadeUserSimulator(AbstractUserSimulator):
         loop = asyncio.get_running_loop()
         requested_at = self._barge_in_count
         asked_at = loop.time()
+        if self._interruptor is None:
+            return
         try:
             choice, p_interrupt = await self._interruptor.decide(goal, list(self._history), heard)
         except Exception as exc:
+            # TODO: surface failures (result.json / run summary); a run whose decisions all fail looks valid.
             logger.warning(f"Interruption decision failed: {exc}")
             return
         decision_ms = (loop.time() - asked_at) * 1000.0

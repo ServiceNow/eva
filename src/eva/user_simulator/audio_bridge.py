@@ -1000,6 +1000,7 @@ class BotToBotAudioBridge:
                         silence_chunks_sent += 1
                         next_send_time = silence_start_time + (silence_chunks_sent * send_interval)
                         if self.record_callback:
+                            # TODO: Rate assistant response to back channel using event timestamp in turn taking (it must talk through the event + some more)
                             self.record_callback("user_clean", b"\x00" * pcm_chunk_size)
 
                 elif self._pending_trailing_noise_chunks > 0 and not pending_audio and not self._user_audio_active:
