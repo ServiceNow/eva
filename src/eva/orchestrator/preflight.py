@@ -14,6 +14,9 @@ Design notes:
   frame — is treated as a pass, so preflight never blocks an otherwise-valid run.
 - S2S live probing is not yet supported (each framework needs its own connect path);
   S2S relies on the config-level credential validation in ``RunConfig``.
+- Validation judges (``LLM_METRICS``) are probed with a text request through ``LLMClient``, the
+  client the metrics use. A judge model missing from ``EVA_MODEL_LIST`` otherwise fails every
+  record's validation on every attempt.
 """
 
 import asyncio
@@ -41,9 +44,12 @@ from eva.assistant.pipeline.services import (
     create_tts_service,
 )
 from eva.assistant.services.llm import LiteLLMClient
+from eva.metrics.registry import get_global_registry
 from eva.models.config import CascadeSimulatorConfig, PipelineType, RunConfig, get_model_alias_from_params
+from eva.orchestrator.validation_runner import LLM_METRICS
 from eva.user_simulator.cascade.stt import ScribeStreamingSTT
 from eva.user_simulator.cascade.tts import CartesiaStreamingTTS
+from eva.utils.llm_client import LLMClient
 from eva.utils.logging import get_logger
 
 logger = get_logger(__name__)
@@ -62,7 +68,8 @@ class PreflightError(RuntimeError):
 class ProbeResult:
     """Outcome of probing a single model/provider."""
 
-    model_type: str  # "LLM", "STT", "TTS", "AUDIO_LLM", "USER_SIM_LLM", "USER_SIM_STT", "USER_SIM_TTS"
+    # "LLM", "STT", "TTS", "AUDIO_LLM", "USER_SIM_LLM", "USER_SIM_STT", "USER_SIM_TTS", "VALIDATION_JUDGE"
+    model_type: str
     model_alias: str
     ok: bool
     detail: str = ""
@@ -185,6 +192,23 @@ async def _probe_user_sim_tts(sim: CascadeSimulatorConfig, language: str) -> tup
     return True, ""
 
 
+async def _probe_validation_judge(config: RunConfig, metric_name: str) -> tuple[bool, str]:
+    """Probe the judge model that a validation metric will call.
+
+    The model comes from a metric built with ``config.metric_configs``, so overrides apply. A text
+    request suffices for audio judges: it shows the model resolves in the router and its credentials work.
+    """
+    metric = get_global_registry().create(metric_name, config.metric_configs.get(metric_name, {}))
+    judge = getattr(metric, "llm_client", None)
+    if judge is None:
+        return True, ""
+    try:
+        await LLMClient(model=judge.model, max_retries=0).generate_text([{"role": "user", "content": "ping"}])
+    except Exception as e:
+        raise RuntimeError(f"judge model {judge.model!r}: {e}") from e
+    return True, ""
+
+
 async def _guard(
     model_type: str, model_alias: str, probe: Coroutine[Any, Any, tuple[bool, str]], timeout: float
 ) -> ProbeResult:
@@ -203,7 +227,8 @@ async def _run_preflight(config: RunConfig) -> list[ProbeResult]:
     """Probe every model the run will use; return one ``ProbeResult`` per component.
 
     S2S assistants are skipped (no live probe yet) — only a log line is emitted. A cascade user
-    simulator's LLM, STT, and TTS are probed regardless of the assistant's pipeline.
+    simulator's LLM, STT, and TTS, and the judge model of each validation LLM metric, are probed
+    regardless of the assistant's pipeline.
     """
     timeout = config.preflight_timeout_seconds
     model = config.model
@@ -225,6 +250,8 @@ async def _run_preflight(config: RunConfig) -> list[ProbeResult]:
         probes.append(("USER_SIM_LLM", sim.model, _probe_user_sim_llm(sim)))
         probes.append(("USER_SIM_STT", sim.stt_model, _probe_user_sim_stt(sim, language)))
         probes.append(("USER_SIM_TTS", sim.tts_model, _probe_user_sim_tts(sim, language)))
+
+    probes.extend(("VALIDATION_JUDGE", name, _probe_validation_judge(config, name)) for name in LLM_METRICS)
 
     if not probes:
         return []
