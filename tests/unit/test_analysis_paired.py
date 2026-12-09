@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import json
+
 import numpy as np
 import pandas as pd
 import pytest
@@ -9,7 +11,7 @@ import pytest
 pytest.importorskip("streamlit")
 pytest.importorskip("diff_viewer")
 
-from apps.analysis import _paired_comparison_table  # noqa: E402
+from apps.analysis import _config_differences, _paired_comparison_table, _scenario_frame  # noqa: E402
 
 
 def _frame(values: dict[str, list[float | None]], ids: list[str]) -> pd.DataFrame:
@@ -89,10 +91,6 @@ def test_holm_correction_applied():
 
 
 def test_scenario_frame_drops_record_level_failed_attempts(tmp_path):
-    import json
-
-    from apps.analysis import _scenario_frame
-
     def write(record: str, score: float) -> None:
         d = tmp_path / "records" / record
         d.mkdir(parents=True)
@@ -106,3 +104,59 @@ def test_scenario_frame_drops_record_level_failed_attempts(tmp_path):
     frame = _scenario_frame(tmp_path)
     assert list(frame.index) == ["A1"]
     assert frame.loc["A1", "task_completion"] == 1.0
+
+
+def test_dropped_counts_per_system():
+    a = _frame({"m": [0.5, None, 0.5, 0.5]}, ["s0", "s1", "s2", "s3"])  # A missing s1
+    b = _frame({"m": [0.6, 0.6, None, 0.6, 0.6]}, ["s0", "s1", "s2", "s3", "s4"])  # B missing s2; s4 only in B
+    row = _paired_comparison_table({"d": a}, {"d": b}, ["m"], seed_key="k").iloc[0]
+    assert row["n_pairs"] == 2
+    assert row["dropped_a"] == 2  # s1 (A errored) + s4 (A never ran it)
+    assert row["dropped_b"] == 1  # s2
+
+
+def test_dropped_counts_when_metric_missing_on_one_side():
+    a = _frame({"m": [0.5, 0.5], "other": [1.0, 1.0]}, ["s0", "s1"])
+    b = _frame({"other": [1.0, 1.0]}, ["s0", "s1"])
+    table = _paired_comparison_table({"d": a}, {"d": b}, ["m", "other"], seed_key="k")
+    assert list(table["metric"]) == ["other"]  # no pairs for "m"
+
+
+def _cfg(**overrides) -> dict:
+    cfg = {
+        "dataset_path": "data/airline_dataset.json",
+        "provenance": {"dataset": {"sha256": "abc"}, "metrics_version": "2.2.4"},
+        "user_simulator": {"provider": "elevenlabs"},
+        "metric_configs": {},
+    }
+    cfg.update(overrides)
+    return cfg
+
+
+def test_config_differences_none_when_equal():
+    assert _config_differences(_cfg(), _cfg()) == []
+
+
+def test_config_differences_lists_judge_dataset_and_simulator():
+    b = _cfg(
+        provenance={"dataset": {"sha256": "xyz"}, "metrics_version": "2.2.4"},
+        user_simulator={"provider": "other"},
+        metric_configs={"turn_taking": {"audio_judge_model": "judge-x"}},
+    )
+    diffs = _config_differences(_cfg(), b)
+    assert any(d.startswith("Dataset") and "abc" in d and "xyz" in d for d in diffs)
+    assert any("User simulator" in d and "provider" in d for d in diffs)
+    assert any("turn_taking.audio_judge_model" in d and "default" in d and "judge-x" in d for d in diffs)
+    assert not any("Metrics version" in d for d in diffs)
+
+
+def test_config_differences_hides_sensitive_values():
+    b = _cfg(metric_configs={"judge": {"api_key": "secret-value"}})
+    diffs = _config_differences(_cfg(), b)
+    assert diffs == ["Judge models (metric_configs) `judge.api_key`: differs"]
+
+
+def test_config_differences_shortens_long_hashes():
+    a = _cfg(provenance={"dataset": {"sha256": "a" * 64}, "metrics_version": "2.2.4"})
+    b = _cfg(provenance={"dataset": {"sha256": "b" * 64}, "metrics_version": "2.2.4"})
+    assert _config_differences(a, b) == [f"Dataset: A = `{'a' * 12}…`, B = `{'b' * 12}…`"]

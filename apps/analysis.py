@@ -14,7 +14,9 @@ import json
 import os
 import re
 import sys
+from collections.abc import Callable
 from pathlib import Path
+from typing import Any
 
 import numpy as np
 import pandas as pd
@@ -1659,8 +1661,11 @@ def _paired_comparison_table(
 
     ``frames_a`` / ``frames_b`` map domain -> per-scenario frame (see ``_scenario_frame``).
     Scenarios are paired on (domain, record id); a scenario is used for a metric only
-    when both systems have a value. Domains are weighted equally (each domain's mean
-    delta, averaged), and the bootstrap resamples scenarios within each domain.
+    when both systems have a value. ``dropped_a`` / ``dropped_b`` count scenarios left
+    out because only A / only B lacked a value (errored, missing, or not run), since
+    one-sided drops can bias the difference toward the system that errors more.
+    Domains are weighted equally (each domain's mean delta, averaged), and the
+    bootstrap resamples scenarios within each domain.
 
     ``seed_key`` identifies the system pair independent of A/B order, and ``flip_seed``
     is True when A/B are the reverse of that order, so swapping A and B yields the
@@ -1669,11 +1674,15 @@ def _paired_comparison_table(
     rows: list[dict] = []
     for metric in metrics:
         a_vals, b_vals, strata = [], [], []
+        dropped_a = dropped_b = 0
         for domain in sorted(set(frames_a) & set(frames_b)):
             fa, fb = frames_a[domain], frames_b[domain]
-            if metric not in fa.columns or metric not in fb.columns:
-                continue
-            joined = pd.concat([fa[metric].rename("a"), fb[metric].rename("b")], axis=1, join="inner").dropna()
+            col_a = fa[metric] if metric in fa.columns else pd.Series(np.nan, index=fa.index)
+            col_b = fb[metric] if metric in fb.columns else pd.Series(np.nan, index=fb.index)
+            both = pd.concat([col_a.rename("a"), col_b.rename("b")], axis=1, join="outer")
+            dropped_a += int((both["a"].isna() & both["b"].notna()).sum())
+            dropped_b += int((both["b"].isna() & both["a"].notna()).sum())
+            joined = both.dropna()
             a_vals.extend(joined["a"].tolist())
             b_vals.extend(joined["b"].tolist())
             strata.extend([domain] * len(joined))
@@ -1702,6 +1711,8 @@ def _paired_comparison_table(
         row = {
             "metric": metric,
             "n_pairs": len(deltas),
+            "dropped_a": dropped_a,
+            "dropped_b": dropped_b,
             "n_domains": len(set(strata)),
             "mean_a": mean_a,
             "mean_b": mean_b,
@@ -1729,6 +1740,54 @@ def _paired_comparison_table(
     table["better"] = np.where(ci_excludes_zero, np.where(b_better, "B", "A"), "—")
     table["holm_significant"] = table["p_holm"] < _PAIRED_ALPHA
     return table
+
+
+_COMPARABILITY_FIELDS: dict[str, Callable[[dict], Any]] = {
+    "Dataset": lambda c: ((c.get("provenance") or {}).get("dataset") or {}).get("sha256") or c.get("dataset_path"),
+    "User simulator": lambda c: c.get("user_simulator"),
+    "Judge models (metric_configs)": lambda c: c.get("metric_configs") or {},
+    "Metrics version": lambda c: (c.get("provenance") or {}).get("metrics_version"),
+}
+_SENSITIVE_KEY_PARTS = ("key", "token", "secret", "password")
+
+
+def _flatten(value: Any, prefix: str = "") -> dict[str, Any]:
+    """Flatten nested dicts to ``{"a.b": leaf}`` so differences can be listed per setting."""
+    if isinstance(value, dict):
+        out: dict[str, Any] = {}
+        for k, v in value.items():
+            out.update(_flatten(v, f"{prefix}.{k}" if prefix else str(k)))
+        return out
+    return {prefix: value}
+
+
+def _short(value: Any) -> str:
+    """Display form of a config value: ``default`` for None, long strings (hashes) cut to 12 chars."""
+    if value is None:
+        return "default"
+    text = str(value)
+    return f"{text[:12]}…" if isinstance(value, str) and len(text) > 40 else text
+
+
+def _config_differences(cfg_a: dict, cfg_b: dict) -> list[str]:
+    """Describe settings that differ between two runs and could make pairing unfair.
+
+    Compares the dataset (by hash, falling back to path), user simulator, judge model
+    overrides and metrics version. Values under sensitive-looking keys are not shown.
+    """
+    diffs: list[str] = []
+    for label, get in _COMPARABILITY_FIELDS.items():
+        flat_a, flat_b = _flatten(get(cfg_a)), _flatten(get(cfg_b))
+        for key in sorted(set(flat_a) | set(flat_b)):
+            va, vb = flat_a.get(key), flat_b.get(key)
+            if va == vb:
+                continue
+            name = f"{label} `{key}`" if key else label
+            if any(part in key.lower() for part in _SENSITIVE_KEY_PARTS):
+                diffs.append(f"{name}: differs")
+            else:
+                diffs.append(f"{name}: A = `{_short(va)}`, B = `{_short(vb)}`")
+    return diffs
 
 
 def _paired_metric_label(metric: str) -> str:
@@ -1835,6 +1894,14 @@ def _render_paired_comparison(
 
     dirs_a, dirs_b = _latest_runs(sys_a), _latest_runs(sys_b)
 
+    for domain in domains:
+        diffs = _config_differences(_load_run_config(dirs_a[domain]), _load_run_config(dirs_b[domain]))
+        if diffs:
+            st.warning(
+                f"**{domain}**: these runs differ in settings that affect scores, so differences may not be "
+                "due to the systems alone:\n- " + "\n- ".join(diffs)
+            )
+
     available = list(_EVA_BAR_COMPOSITES) + list(ordered_metrics)
     with st.expander(f"Metrics ({len(available)} available)"):
         selected_metrics = st.multiselect(
@@ -1882,6 +1949,7 @@ def _render_paired_comparison(
         {
             "Metric": [_paired_metric_label(m) for m in table["metric"]],
             "Pairs": table["n_pairs"],
+            "Dropped (A / B)": [f"{a} / {b}" for a, b in zip(table["dropped_a"], table["dropped_b"])],
             "A mean": table["mean_a"],
             "B mean": table["mean_b"],
             "Δ (B − A)": table["delta"],
@@ -1906,6 +1974,8 @@ def _render_paired_comparison(
     styled = display.style.format(fmt, na_rep="—").map(_better_color, subset=["Better"])
     st.dataframe(styled, hide_index=True, column_config={"Metric": st.column_config.Column(pinned=True)})
     st.caption(
+        "Dropped (A / B) counts scenarios left out because only A or only B lacked a value; if one side "
+        "drops many more, its harder scenarios may be missing, which biases the difference in its favor. "
         "Wins count scenarios where each system did better on that metric (direction-aware). "
         f"{_LOWER_IS_BETTER_PREFIX}marks lower-is-better metrics."
     )
