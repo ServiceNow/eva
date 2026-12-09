@@ -98,3 +98,70 @@ class TestRunSeed:
         result = subprocess.run([sys.executable, "-c", script], capture_output=True, text=True, check=True)
         subprocess_value = int(result.stdout.strip())
         assert in_process == subprocess_value
+
+
+class TestPairedBootstrapCI:
+    def test_unstratified_matches_bootstrap_ci(self):
+        from eva.utils.bootstrap import paired_bootstrap_ci
+
+        deltas = np.array([0.1, -0.2, 0.3, 0.0, 0.5])
+        assert paired_bootstrap_ci(deltas, seed=7) == bootstrap_ci(deltas, seed=7)
+
+    def test_empty(self):
+        from eva.utils.bootstrap import paired_bootstrap_ci
+
+        assert paired_bootstrap_ci(np.array([]), seed=0) == (None, None)
+
+    def test_stratified_weights_domains_equally(self):
+        from eva.utils.bootstrap import paired_bootstrap_ci
+
+        # Constant within each stratum: every resample has the same per-stratum mean,
+        # so the CI collapses to the equal-weight mean of 1.0 and 0.0 -> 0.5,
+        # not the scenario-weighted mean (9*1 + 1*0)/10 = 0.9.
+        deltas = np.array([1.0] * 9 + [0.0])
+        strata = np.array(["a"] * 9 + ["b"])
+        lo, hi = paired_bootstrap_ci(deltas, strata, seed=0)
+        assert lo == hi == 0.5
+
+    def test_stratified_ci_contains_mean(self):
+        from eva.utils.bootstrap import paired_bootstrap_ci
+
+        rng = np.random.default_rng(0)
+        deltas = rng.normal(0.2, 0.1, size=40)
+        strata = np.array(["x", "y"] * 20)
+        lo, hi = paired_bootstrap_ci(deltas, strata, seed=1)
+        assert lo < 0.2 < hi
+
+
+class TestPairedPermutationPvalue:
+    def test_all_zero(self):
+        from eva.utils.bootstrap import paired_permutation_pvalue
+
+        assert paired_permutation_pvalue(np.zeros(5), seed=0) == 1.0
+
+    def test_empty(self):
+        from eva.utils.bootstrap import paired_permutation_pvalue
+
+        assert paired_permutation_pvalue(np.array([]), seed=0) is None
+
+    def test_clear_effect_is_significant(self):
+        from eva.utils.bootstrap import paired_permutation_pvalue
+
+        deltas = np.full(30, 0.3) + np.linspace(-0.05, 0.05, 30)
+        assert paired_permutation_pvalue(deltas, seed=0) < 0.001
+
+    def test_symmetric_noise_not_significant(self):
+        from eva.utils.bootstrap import paired_permutation_pvalue
+
+        deltas = np.array([0.5, -0.5, 0.2, -0.2, 0.1, -0.1])
+        assert paired_permutation_pvalue(deltas, seed=0) == 1.0
+
+    def test_sign_invariant_and_stratified(self):
+        from eva.utils.bootstrap import paired_permutation_pvalue
+
+        rng = np.random.default_rng(3)
+        deltas = rng.normal(0.05, 0.2, size=20)
+        strata = np.array(["a"] * 12 + ["b"] * 8)
+        p = paired_permutation_pvalue(deltas, strata, seed=5)
+        assert p == paired_permutation_pvalue(-deltas, strata, seed=5)
+        assert 0.0 < p <= 1.0
