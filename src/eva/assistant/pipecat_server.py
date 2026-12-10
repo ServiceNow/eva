@@ -76,7 +76,8 @@ VAD_STOP_SECS = 0.2  # How long silence must be detected before triggering stop 
 SMART_TURN_STOP_SECS = 3  # Default from SmartTurnParams
 # Pre-speech audio buffer - captures audio BEFORE VAD fires to avoid cutting off speech start.
 # Should be larger than pipecat's VAD start_secs (0.2s) to account for VAD latency.
-VAD_PRE_SPEECH_BUFFER_SECS = 0.5
+# Default for audio-LLM; override with `pre_speech_buffer_secs` in EVA_MODEL__AUDIO_LLM_PARAMS.
+VAD_PRE_SPEECH_BUFFER_SECS = 1.5
 
 
 class PipecatAssistantServer(AbstractAssistantServer):
@@ -383,8 +384,11 @@ class PipecatAssistantServer(AbstractAssistantServer):
             audio_llm_processor = None
             if self.pipeline_config.pipeline_type == PipelineType.AUDIO_LLM:
                 assert alm_client is not None  # Set in AUDIO_LLM branch above
+                pre_speech_secs = self.pipeline_config.audio_llm_params.get(
+                    "pre_speech_buffer_secs", VAD_PRE_SPEECH_BUFFER_SECS
+                )
                 audio_llm_audio_collector = AudioLLMUserAudioCollector(
-                    context, user_aggregator, pre_speech_secs=VAD_PRE_SPEECH_BUFFER_SECS
+                    context, user_aggregator, pre_speech_secs=pre_speech_secs
                 )
                 audio_llm_processor = AudioLLMProcessor(
                     current_date_time=self.current_date_time,
@@ -718,6 +722,12 @@ class PipecatAssistantServer(AbstractAssistantServer):
             if self.pipeline_config.pipeline_type == PipelineType.S2S:
                 await task.queue_frames([LLMRunFrame()])
             else:
+                # The greeting is scripted TTS, not model output, so no downstream handler
+                # records it. Log it to the transcript (not the LLM context) explicitly.
+                self.audit_log.append_transcript_only_assistant(self.initial_message)
+                await self._save_transcript_message_from_turn(
+                    role="assistant", content=self.initial_message, timestamp=self._current_iso_timestamp()
+                )
                 await task.queue_frames([TTSSpeakFrame(self.initial_message)])
 
         @transport.event_handler("on_client_disconnected")
