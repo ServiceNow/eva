@@ -16,6 +16,7 @@ from eva.assistant.apriel_realtime_server import (
     _AudioPlayback,
     _UserTurnRecord,
 )
+from eva.models.config import LANGUAGE_DISPLAY_NAMES
 
 
 def _bare_server() -> AprielRealtimeAssistantServer:
@@ -25,6 +26,7 @@ def _bare_server() -> AprielRealtimeAssistantServer:
     srv.pipeline_config.s2s_params = {"api_key": "sk-test", "model": "gpt-realtime-mini"}
     srv.pipeline_config.parallel_tool_calls = None
     srv._model = "gpt-realtime-mini"
+    srv.language = "en"
     srv._system_prompt = "you are a helpful assistant"
     srv._realtime_tools = []
     srv._assistant_state = _AssistantResponseState()
@@ -164,7 +166,7 @@ class TestBuildSessionConfig:
         srv = _bare_server()
         srv.pipeline_config.s2s_params = {"api_key": "sk-test", "model": "gpt-realtime-mini"}
         cfg = srv._build_session_config()
-        assert cfg["audio"]["input"]["transcription"] == {"model": "whisper-1"}
+        assert cfg["audio"]["input"]["transcription"] == {"model": "whisper-1", "language": "en"}
 
     def test_explicit_null_disables_input_transcription(self):
         srv = _bare_server()
@@ -195,7 +197,73 @@ class TestBuildSessionConfig:
         assert cfg["audio"]["output"]["voice"] == "auto"
         assert cfg["enable_thinking"] is True
         assert cfg["pre_tool_speech"] is False
-        assert cfg["apriel"] == apriel
+        assert cfg["apriel"] == {"tts_input_streaming": "token", "tts_language": "en"}
+        assert apriel == {"tts_input_streaming": "token"}
+
+    @pytest.mark.parametrize(
+        ("run_language", "expected"), [("ja", "ja"), ("ko", "ko"), ("es-MX", "es"), ("fr_CA", "fr")]
+    )
+    def test_run_language_sets_speech_and_transcription_language(self, run_language, expected):
+        srv = _bare_server()
+        srv.language = run_language
+
+        cfg = srv._build_session_config()
+
+        assert cfg["apriel"] == {"tts_language": expected}
+        assert cfg["audio"]["input"]["transcription"] == {"model": "whisper-1", "language": expected}
+
+    def test_every_eva_language_is_sent_as_its_base_code(self):
+        # The worker passes the run language as pipecat's `Language` enum.
+        expected = {
+            "en": "en",
+            "fr": "fr",
+            "fr-CA": "fr",
+            "es": "es",
+            "de": "de",
+            "hi": "hi",
+            "ko": "ko",
+            "nl": "nl",
+            "it": "it",
+            "ja": "ja",
+        }
+        assert {language.value for language in LANGUAGE_DISPLAY_NAMES} == set(expected)
+        for language in LANGUAGE_DISPLAY_NAMES:
+            srv = _bare_server()
+            srv.language = language
+            cfg = srv._build_session_config()
+            code = expected[language.value]
+            assert cfg["apriel"] == {"tts_language": code}, language
+            assert cfg["audio"]["input"]["transcription"] == {"model": "whisper-1", "language": code}, language
+
+    def test_language_code_param_overrides_the_run_language(self):
+        srv = _bare_server()
+        srv.language = "en"
+        srv.pipeline_config.s2s_params = {"api_key": "sk-test", "model": "m", "language_code": "ja"}
+
+        cfg = srv._build_session_config()
+
+        assert cfg["apriel"]["tts_language"] == "ja"
+        assert cfg["audio"]["input"]["transcription"]["language"] == "ja"
+
+    def test_auto_language_leaves_detection_to_the_endpoint(self):
+        srv = _bare_server()
+        srv.language = "ja"
+        srv.pipeline_config.s2s_params = {"api_key": "sk-test", "model": "m", "language_code": "auto"}
+
+        cfg = srv._build_session_config()
+
+        assert "apriel" not in cfg
+        assert cfg["audio"]["input"]["transcription"] == {"model": "whisper-1"}
+
+    def test_explicit_apriel_tts_language_wins(self):
+        srv = _bare_server()
+        srv.language = "ja"
+        srv.pipeline_config.s2s_params = {"api_key": "sk-test", "model": "m", "apriel": {"tts_language": "auto"}}
+
+        cfg = srv._build_session_config()
+
+        assert cfg["apriel"]["tts_language"] == "auto"
+        assert cfg["audio"]["input"]["transcription"]["language"] == "ja"
 
     def test_reasoning_effort_optional(self):
         srv = _bare_server()
@@ -808,11 +876,12 @@ class TestAprielNames:
         srv = _bare_server()
         srv.pipeline_config.s2s_params["apriel"] = {"voice_history_mode": "transcript"}
         session = srv._build_session_config()
-        assert session["apriel"] == {"voice_history_mode": "transcript"}
+        assert session["apriel"] == {"voice_history_mode": "transcript", "tts_language": "en"}
 
     def test_explicit_empty_session_settings_are_preserved(self):
         srv = _bare_server()
         srv.pipeline_config.s2s_params["apriel"] = {}
+        srv.pipeline_config.s2s_params["language_code"] = "auto"
         assert srv._build_session_config()["apriel"] == {}
 
     def test_proxy_key_is_used_without_mutating_settings(self):
