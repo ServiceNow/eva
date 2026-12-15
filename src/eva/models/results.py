@@ -80,7 +80,7 @@ class ConversationResult(BaseModel):
     tools_called: list[str] = Field(default_factory=list, description="List of tools that were called")
     conversation_ended_reason: str | None = Field(
         None,
-        description="Reason conversation ended: 'goodbye', 'timeout', 'transfer', 'error'",
+        description="Reason conversation ended: 'goodbye', 'assistant_hangup', 'timeout', 'transfer', 'error'",
     )
     initial_scenario_db_hash: str | None = Field(None, description="SHA-256 hash of initial scenario database")
     final_scenario_db_hash: str | None = Field(None, description="SHA-256 hash of final scenario database")

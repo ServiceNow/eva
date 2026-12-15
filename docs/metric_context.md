@@ -177,6 +177,7 @@ Counts and flags computed during benchmark execution.
 - **`conversation_finished: bool`** - Whether the conversation ended naturally with a goodbye message.
 - **`conversation_ended_reason: Optional[str]`** - Reason the conversation ended. This is used to determine if the conversation is valid.
   - `"goodbye"`: User or assistant said goodbye
+  - `"assistant_hangup"`: The assistant server ended the call on purpose (`signal_assistant_hangup()`)
   - `"timeout"`: Conversation exceeded max duration
   - `"transfer"`: Assistant transferred to live agent
   - `"error"`: An error occurred

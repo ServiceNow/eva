@@ -26,8 +26,8 @@
   "ConversationValidEndMetric": {
     "name": "conversation_valid_end",
     "prompt_hash": null,
-    "source_hash": "afa2afc284d9",
-    "version": "v0.1"
+    "source_hash": "6235539c08bf",
+    "version": "v0.2"
   },
   "DelegationRateMetric": {
     "name": "delegation_rate",
@@ -98,8 +98,8 @@
   "UserBehavioralFidelityMetric": {
     "name": "user_behavioral_fidelity",
     "prompt_hash": "dfb9e4c46db9",
-    "source_hash": "6ff245924058",
-    "version": "v0.2"
+    "source_hash": "f51ac0357040",
+    "version": "v0.3"
   },
   "UserSpeechFidelityMetric": {
     "name": "user_speech_fidelity",

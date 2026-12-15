@@ -57,6 +57,22 @@ class TestUserBehavioralFidelity:
         # Cascade evidence should include agent-side transcript label
         assert "Agent-Side Transcript" in variables["conversation_evidence"]
 
+    @pytest.mark.parametrize(
+        ("reason", "expected"),
+        [("goodbye", "the user calling the end_call tool."), ("assistant_hangup", "The user did NOT call end_call")],
+    )
+    def test_conversation_end_names_who_ended_the_call(self, reason, expected):
+        ctx = make_metric_context(
+            user_goal=_USER_GOAL,
+            agent_id="agent_airline",
+            pipeline_type="cascade",
+            conversation_ended_reason=reason,
+        )
+
+        variables = self.metric.get_prompt_variables(ctx, "User: hi\nBot: hello")
+
+        assert expected in variables["conversation_end"]
+
     def test_get_prompt_variables_s2s(self):
         ctx = make_metric_context(
             user_goal=_USER_GOAL,

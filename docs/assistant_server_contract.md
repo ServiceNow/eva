@@ -41,6 +41,8 @@ produce `ConversationResult`. The server name must be registered in
 - [ ] Write token usage via `self._metrics_log.write_token_usage()`
 - [ ] Call `await super().save_outputs()` inside `stop()` implementation
 - [ ] Register the server in `_get_server_class()` in `worker.py`
+- [ ] If the assistant can end the call itself, call `self.signal_assistant_hangup()`
+      before closing the WebSocket (see [Ending the call from the assistant](#ending-the-call-from-the-assistant))
 
 ---
 
@@ -146,6 +148,26 @@ real-time pace. Both `openai_realtime_server.py` and `gemini_live_server.py` use
 dedicated `_pace_audio_output` asyncio task to drain a queue at this rate — copy that
 pattern. If audio is sent too fast or too slow, the user simulator's may incorrectly detect
 turn boundaries.
+
+### Ending the call from the assistant
+
+Normally the user simulator ends the call by calling `end_call` after its goodbye. If the
+assistant can hang up itself, for example after its own goodbye, call
+`self.signal_assistant_hangup()` from the event loop **before** closing the WebSocket:
+
+```python
+# ...after the goodbye audio has been sent
+self.signal_assistant_hangup()
+await websocket.close()
+```
+
+The conversation then ends with reason `assistant_hangup`, which `conversation_valid_end`
+accepts. (With the ElevenLabs user simulator, if its post-call check finds that the user also
+called `end_call`, the reason becomes `goodbye`, which is also valid.) A WebSocket closed
+without the signal is recorded as `assistant_disconnect` (`elevenlabs_disconnect` with the
+ElevenLabs user simulator), the same as a crash, and the record fails validation. The signal
+has no effect if the call has
+already ended for another reason.
 
 ### Audio conversion utilities (`utils/audio_utils.py`)
 
