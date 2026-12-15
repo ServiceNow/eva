@@ -7,15 +7,19 @@ from eva.metrics.base import CodeMetric, MetricContext
 from eva.metrics.processor import is_agent_timeout_on_user_turn
 from eva.metrics.registry import register_metric
 from eva.models.results import MetricScore
-from eva.utils.conversation_checks import resolve_user_simulator_events_path
+from eva.utils.conversation_checks import (
+    ASSISTANT_HANGUP_REASON,
+    VALID_END_REASONS,
+    resolve_user_simulator_events_path,
+)
 
 
 @register_metric
 class ConversationValidEndMetric(CodeMetric):
-    """Binary score: 1.0 when the conversation ended on goodbye OR agent-timeout-on-user-turn; 0.0 otherwise."""
+    """Binary score: 1.0 on goodbye, a deliberate assistant hang-up, or agent-timeout-on-user-turn; 0.0 otherwise."""
 
     name = "conversation_valid_end"
-    version = "v0.1"
+    version = "v0.2"
     description = "Validation metric: conversation reached a definitive end state"
     category = "validation"
 
@@ -100,7 +104,7 @@ class ConversationValidEndMetric(CodeMetric):
             details = data.get("details", {})
             reason = details.get("reason")
 
-            if reason != "goodbye":
+            if reason not in VALID_END_REASONS:
                 return MetricScore(
                     name=self.name,
                     score=0.0,
@@ -120,7 +124,12 @@ class ConversationValidEndMetric(CodeMetric):
                 details={
                     "ended_properly": True,
                     "last_event_type": event_type,
-                    "details": "end_call was called successfully",
+                    "reason": reason,
+                    "details": (
+                        "the assistant ended the call on purpose"
+                        if reason == ASSISTANT_HANGUP_REASON
+                        else "end_call was called successfully"
+                    ),
                     "file_path": str(events_path),
                 },
             )

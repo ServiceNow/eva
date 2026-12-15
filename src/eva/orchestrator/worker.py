@@ -419,6 +419,9 @@ class ConversationWorker:
         # (the turn-end fallback nudge) to fire into an already-closed conversation.
         if self._assistant_server is not None:
             self._user_simulator.on_conversation_ending = self._assistant_server.notify_conversation_ending
+            # The other direction: an assistant that hangs up on purpose says so first, so the
+            # call is recorded as a deliberate end rather than an unexplained disconnect.
+            self._assistant_server.on_assistant_hangup = self._user_simulator.on_assistant_hangup
 
     def _conversation_guard_timeout_seconds(self) -> int:
         """Keep the worker guard outside the provider's timeout and cleanup window."""
