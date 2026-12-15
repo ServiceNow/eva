@@ -15,6 +15,7 @@ from eva.models.config import LANGUAGE_DISPLAY_NAMES, PerturbationConfig
 from eva.user_simulator.event_logger import UserSimulatorEventLogger
 from eva.user_simulator.perturbation import AudioPerturbator
 from eva.utils.audio_utils import save_audio_track
+from eva.utils.conversation_checks import ASSISTANT_HANGUP_REASON
 from eva.utils.culture import add_user_language_directive
 from eva.utils.logging import current_record_id, get_logger
 from eva.utils.prompt_manager import get_prompt_manager
@@ -138,6 +139,14 @@ class AbstractUserSimulator(ABC):
             self.on_conversation_ending(reason or self._end_reason)
         except Exception as e:
             logger.warning(f"Failed to signal conversation ending to the assistant: {e}")
+
+    def on_assistant_hangup(self) -> None:
+        """End the conversation because the assistant hung up on purpose.
+
+        The worker connects this to the assistant server's ``signal_assistant_hangup``. A call that
+        has already ended keeps its first reason.
+        """
+        self._on_conversation_end(ASSISTANT_HANGUP_REASON)
 
     def _on_conversation_end(self, reason: str = "goodbye") -> None:
         if not self._conversation_done.is_set():

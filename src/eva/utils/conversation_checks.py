@@ -14,6 +14,15 @@ logger = get_logger(__name__)
 USER_SIMULATOR_EVENTS_FILENAME = "user_simulator_events.jsonl"
 LEGACY_ELEVENLABS_EVENTS_FILENAME = "elevenlabs_events.jsonl"
 
+#: End reason recorded when the assistant server ends the call on purpose, for example by hanging
+#: up after its goodbye. Set through ``AbstractAssistantServer.signal_assistant_hangup``.
+ASSISTANT_HANGUP_REASON = "assistant_hangup"
+
+#: End reasons that count as a definitive end: the simulated user said goodbye and called
+#: ``end_call``, or the assistant server reported a deliberate hang-up. An unexplained assistant
+#: disconnect (``assistant_disconnect``) is not one of them.
+VALID_END_REASONS = frozenset({"goodbye", ASSISTANT_HANGUP_REASON})
+
 
 def resolve_user_simulator_events_path(output_dir: Path, stored_path: str | None = None) -> Path | None:
     """Resolve the neutral event file, falling back to the legacy ElevenLabs artifact."""
@@ -32,7 +41,7 @@ def resolve_user_simulator_events_path(output_dir: Path, stored_path: str | None
 
 
 def check_conversation_finished(output_dir: Path) -> bool:
-    """Check if a conversation ended properly with a goodbye.
+    """Check if a conversation ended properly: a goodbye or a deliberate assistant hang-up.
 
     Replicates the logic from ConversationFinishedMetric.compute() but
     returns a simple boolean. No LLM calls, just file parsing.
@@ -41,7 +50,7 @@ def check_conversation_finished(output_dir: Path) -> bool:
         output_dir: Path to the record output directory containing simulator events.
 
     Returns:
-        True if the conversation ended with a goodbye, False otherwise
+        True if the conversation ended with a reason in ``VALID_END_REASONS``, False otherwise
     """
     events_path = resolve_user_simulator_events_path(output_dir)
     if events_path is None:
@@ -70,7 +79,7 @@ def check_conversation_finished(output_dir: Path) -> bool:
 
     data = last_event.get("data", {})
     details = data.get("details", {})
-    return details.get("reason") == "goodbye"
+    return details.get("reason") in VALID_END_REASONS
 
 
 LLM_GENERIC_ERROR_MESSAGE = "I'm sorry, I encountered an error processing your request."

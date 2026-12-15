@@ -87,7 +87,7 @@ When a record fails (score 0.0), a deterministic classifier assigns **exactly on
 
 ## Related Metrics
 
-- [conversation_valid_end.md](conversation_valid_end.md) - Validates the conversation ended via the `end_call` tool (simulator-side quality gate).
+- [conversation_valid_end.md](conversation_valid_end.md) - Validates the conversation reached a definitive end, such as the user's `end_call` or a deliberate assistant hang-up (simulator-side quality gate).
 - [response_speed.md](response_speed.md) - Measures per-turn latency between user-end and assistant-start.
 
 ## Implementation Details

@@ -9,6 +9,7 @@ See docs/assistant_server_contract.md for the full specification.
 import asyncio
 import json
 from abc import ABC, abstractmethod
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
@@ -109,6 +110,10 @@ class AbstractAssistantServer(ABC):
         self._server_task: asyncio.Task | None = None
         self._running = False
 
+        # Set by the worker. Called through signal_assistant_hangup when the assistant ends the
+        # call on purpose, so the user simulator records that reason instead of a disconnect.
+        self.on_assistant_hangup: Callable[[], None] | None = None
+
     @abstractmethod
     async def start(self) -> None:
         """Start the server.
@@ -141,6 +146,24 @@ class AbstractAssistantServer(ABC):
             reason: End reason if known (``"goodbye"``, ``"timeout"``, ``"error"``), for logging.
         """
         return None
+
+    def signal_assistant_hangup(self) -> None:
+        """Record that the assistant is ending the call on purpose, e.g. after its goodbye.
+
+        Call it from the event loop before closing the WebSocket. The user simulator then ends
+        the conversation with reason ``assistant_hangup``, which ``conversation_valid_end``
+        accepts. Without it, closing the WebSocket is recorded as a disconnect
+        (``assistant_disconnect``, or ``elevenlabs_disconnect`` with the ElevenLabs simulator),
+        the same as a crash, and the record fails validation.
+
+        Has no effect once the conversation has already ended for another reason. Never raises.
+        """
+        if self.on_assistant_hangup is None:
+            return
+        try:
+            self.on_assistant_hangup()
+        except Exception as e:
+            logger.warning(f"Failed to signal the assistant hang-up to the user simulator: {e}")
 
     async def stop(self) -> asyncio.Task | None:
         """Stop the server: shut down framework, extract audio, save outputs.

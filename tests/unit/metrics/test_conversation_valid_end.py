@@ -100,3 +100,29 @@ class TestConversationValidEnd:
     def test_metric_attributes(self):
         assert self.metric.name == "conversation_valid_end"
         assert self.metric.category == "validation"
+
+
+class TestConversationValidEndAssistantHangup:
+    """An assistant that ends the call on purpose is a valid end; an unexplained disconnect is not."""
+
+    def setup_method(self):
+        self.metric = ConversationValidEndMetric()
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("reason", "expected"),
+        [("assistant_hangup", 1.0), ("assistant_disconnect", 0.0), ("timeout", 0.0)],
+    )
+    async def test_end_reason(self, tmp_path, reason, expected):
+        (tmp_path / "user_simulator_events.jsonl").write_text(
+            json.dumps({"type": "connection_state", "data": {"details": {"reason": reason}}}) + "\n"
+        )
+        ctx = make_metric_context(output_dir=str(tmp_path))
+
+        score = await self.metric.compute(ctx)
+
+        assert score.score == expected
+        assert score.details["ended_properly"] is (expected == 1.0)
+        if expected == 1.0:
+            assert score.details["reason"] == "assistant_hangup"
+            assert score.details["details"] == "the assistant ended the call on purpose"

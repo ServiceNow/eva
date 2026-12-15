@@ -467,3 +467,51 @@ def test_system_prompt_reuses_the_loaded_prompt_files(tmp_path, monkeypatch):
 
     assert len(set(prompts)) == 1
     assert len(loads) == 1
+
+
+async def _run_against_assistant(tmp_path, monkeypatch, *, signal_hangup: bool) -> tuple[str, list, list]:
+    """Run a cascade call against a real local WebSocket assistant that ends the call itself."""
+    import websockets
+
+    monkeypatch.setattr(cascade_simulator, "FINAL_FLUSH_SECONDS", 0.05)
+    simulator = None
+
+    async def assistant(ws):
+        await asyncio.sleep(0.2)  # let the call start
+        if signal_hangup:
+            simulator.on_assistant_hangup()  # what signal_assistant_hangup calls through the worker
+        await ws.close()
+
+    async with websockets.serve(assistant, "127.0.0.1", 0) as server:
+        port = server.sockets[0].getsockname()[1]
+        simulator = _simulator(tmp_path)
+        simulator.server_url = f"ws://127.0.0.1:{port}/ws"
+        simulator._stt = MagicMock(start=AsyncMock(), stop=AsyncMock(), send=AsyncMock(), commit=AsyncMock())
+        simulator._tts = MagicMock(warm_up=AsyncMock(), close=AsyncMock())
+        simulator._save_clean_user_audio = MagicMock()
+        simulator._run_turns = lambda: asyncio.sleep(3600)  # the caller stays quiet
+        signaled: list[str | None] = []
+        simulator.on_conversation_ending = signaled.append
+
+        reason = await asyncio.wait_for(simulator.run_conversation(), timeout=10)
+
+    events = [json.loads(line) for line in (tmp_path / "user_simulator_events.jsonl").read_text().splitlines()]
+    return reason, signaled, events
+
+
+@pytest.mark.asyncio
+async def test_assistant_hangup_is_kept_when_the_socket_closes_after_it(tmp_path, monkeypatch):
+    reason, signaled, events = await _run_against_assistant(tmp_path, monkeypatch, signal_hangup=True)
+
+    assert reason == "assistant_hangup"
+    assert signaled == ["assistant_hangup"]
+    assert events[-1]["type"] == "connection_state"
+    assert events[-1]["data"]["details"]["reason"] == "assistant_hangup"
+
+
+@pytest.mark.asyncio
+async def test_unsignaled_socket_close_is_still_an_assistant_disconnect(tmp_path, monkeypatch):
+    reason, _, events = await _run_against_assistant(tmp_path, monkeypatch, signal_hangup=False)
+
+    assert reason == "assistant_disconnect"
+    assert events[-1]["data"]["details"]["reason"] == "assistant_disconnect"

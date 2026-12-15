@@ -364,6 +364,23 @@ class TestUserSimulatorSelection:
             language="en",
         )
 
+    @pytest.mark.asyncio
+    async def test_worker_connects_the_hangup_signal_both_ways(self, tmp_path, monkeypatch):
+        worker = _make_worker(tmp_path)
+        worker.config.perturbation = None
+        worker.config.language = "en"
+        monkeypatch.setattr("eva.orchestrator.worker.resolve_user_goal", MagicMock(return_value={}))
+        monkeypatch.setattr("eva.orchestrator.worker.resolve_user_config", MagicMock(return_value={}))
+        simulator = MagicMock()
+        monkeypatch.setattr("eva.orchestrator.worker.create_user_simulator", MagicMock(return_value=simulator))
+        server = MagicMock()
+        worker._assistant_server = server
+
+        await worker._start_user_simulator()
+
+        assert simulator.on_conversation_ending is server.notify_conversation_ending
+        assert server.on_assistant_hangup is simulator.on_assistant_hangup
+
     def test_worker_timeout_reserves_provider_cleanup_window(self, tmp_path):
         worker = _make_worker(tmp_path)
 

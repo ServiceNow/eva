@@ -72,7 +72,7 @@ Quality control metrics that identify problematic simulations. These evaluate th
 | Metric | Type | Description |
 |--------|------|-------------|
 | [`user_behavioral_fidelity`](user_behavioral_fidelity.md) | Judge | Whether simulated user corrupted agent evaluation (0-1) |
-| [`conversation_valid_end`](conversation_valid_end.md) | Deterministic | Whether conversation ended with proper end_call tool (0-1) |
+| [`conversation_valid_end`](conversation_valid_end.md) | Deterministic | Whether the conversation reached a definitive end: the user's end_call, a deliberate assistant hang-up, or an agent timeout on the user's turn (0-1) |
 | [`user_speech_fidelity`](user_speech_fidelity.md) | Audio (Gemini) | Whether user simulator speech audio matches intended text (1-3) |
 
 ## Metrics Pipeline
