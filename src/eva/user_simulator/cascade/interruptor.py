@@ -46,8 +46,7 @@ DECISION_CHOICES = [
     },
     {
         "value": "keep_listening",
-        "description": "The default. Nothing reported derails the call, or the reporting clause is still being "
-        "spoken.",
+        "description": "The default. Nothing reported derails the call, or the reporting clause is still being spoken.",
     },
 ]
 
