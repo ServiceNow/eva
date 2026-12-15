@@ -20,6 +20,7 @@ from openai import AsyncOpenAI
 
 from eva.assistant.base_server import AbstractAssistantServer
 from eva.assistant.pipeline.observers import FrameworkLogWriter, MetricsLogWriter
+from eva.models.config import base_language
 from eva.utils.audio_utils import (
     create_twilio_media_message,
     mulaw_8k_to_pcm16_24k,
@@ -264,6 +265,12 @@ class AprielRealtimeAssistantServer(AbstractAssistantServer):
         s2s = self.pipeline_config.s2s_params or {}
         vad = s2s.get("vad_settings", {}) or {}
         transcription_model = s2s.get("transcription_model", "whisper-1")
+        language = self._session_language()
+        transcription: dict[str, Any] | None = None
+        if transcription_model:
+            transcription = {"model": transcription_model}
+            if language:
+                transcription["language"] = language
 
         session_config: dict[str, Any] = {
             "type": "realtime",
@@ -282,7 +289,7 @@ class AprielRealtimeAssistantServer(AbstractAssistantServer):
                         "silence_duration_ms": vad.get("silence_duration_ms", 200),
                         "create_response": True,
                     },
-                    "transcription": {"model": transcription_model} if transcription_model else None,
+                    "transcription": transcription,
                 },
             },
             "tools": self._realtime_tools,
@@ -309,10 +316,29 @@ class AprielRealtimeAssistantServer(AbstractAssistantServer):
                     # bool("false") is True, which would silently invert the setting.
                     raise ValueError(f"s2s_params.{field_name} must be a JSON boolean, got {value!r}")
                 session_config[field_name] = value
-        if "apriel" in s2s:
-            session_config["apriel"] = s2s["apriel"]
+        apriel = dict(s2s.get("apriel") or {})
+        if language:
+            # Speech is synthesized in the run's language instead of being guessed from
+            # the reply text; an explicit `apriel.tts_language` still wins.
+            apriel.setdefault("tts_language", language)
+        if apriel or "apriel" in s2s:
+            session_config["apriel"] = apriel
 
         return session_config
+
+    def _session_language(self) -> str | None:
+        """ISO 639-1 code of the run's language for speech output and input transcription.
+
+        `s2s_params.language_code` takes precedence over the run's language (`EVA_LANGUAGE`);
+        "auto" leaves both to the endpoint's own detection.
+        """
+        s2s = self.pipeline_config.s2s_params or {}
+        language = s2s.get("language_code") or self.language
+        # `self.language` is pipecat's `Language` enum; its value is the BCP 47 tag.
+        tag = str(getattr(language, "value", language) or "").strip()
+        if not tag or tag.lower() == "auto":
+            return None
+        return base_language(tag).lower()
 
     def _create_client(self) -> AsyncOpenAI:
         """Construct the SDK client for the configured Apriel endpoint."""
