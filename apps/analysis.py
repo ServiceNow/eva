@@ -14,19 +14,24 @@ import json
 import os
 import re
 import sys
+from collections.abc import Callable
 from pathlib import Path
+from typing import Any
 
+import numpy as np
 import pandas as pd
 import plotly.express as px
 import plotly.graph_objects as go
 import streamlit as st
 from diff_viewer import diff_viewer
+from statsmodels.stats.multitest import multipletests
 
 import eva.metrics  # noqa: F401
 from apps.audio_plots import preload_audio_data, render_audio_analysis_tab
 from eva.metrics.registry import get_global_registry
 from eva.models.record import EvaluationRecord
 from eva.models.results import ConversationResult, RecordMetrics
+from eva.utils.bootstrap import paired_bootstrap_ci, paired_permutation_pvalue, run_seed
 
 # ============================================================================
 # Configuration
@@ -667,7 +672,9 @@ def _collect_run_metrics(run_dir: Path) -> tuple[list[dict], list[str]]:
                 continue
 
             output_id = f"{record_id}/{trial_label}" if trial_label else record_id
-            is_failed_attempt = "_failed_attempt_" in trial_label or output_id in summary_failed_ids
+            is_failed_attempt = (
+                "_failed_attempt_" in record_id or "_failed_attempt_" in trial_label or output_id in summary_failed_ids
+            )
             row: dict = {"record": record_id, "_is_failed_attempt": is_failed_attempt}
             if trial_label:
                 row["trial"] = trial_label
@@ -1528,10 +1535,14 @@ def render_cross_run_comparison(run_dirs: list[Path]):
     csv = summary_df.drop(columns=["label"]).to_csv(index=False)
     st.download_button("Download CSV", csv, file_name="cross_run_comparison.csv", mime="text/csv")
 
-    # === Per-Sample Heatmap ===
-    if avg_across_domains:
-        return
+    if not avg_across_domains:
+        _render_per_sample_heatmap(filtered_dirs, summary_df, ordered_metrics)
 
+    _render_paired_comparison(summary_df_by_domain, ordered_metrics, avg_across_domains)
+
+
+def _render_per_sample_heatmap(filtered_dirs: list[Path], summary_df: pd.DataFrame, ordered_metrics: list[str]):
+    """Render a system x record heatmap for one selected metric."""
     st.markdown("---")
     st.markdown("#### Per-Sample Heatmap")
 
@@ -1614,6 +1625,367 @@ def render_cross_run_comparison(run_dirs: list[Path]):
                 margin={"l": 20, "r": 20, "t": 50, "b": 120},
             )
             st.plotly_chart(heatmap_fig, width="stretch")
+
+
+# ============================================================================
+# Paired bootstrap comparison
+# ============================================================================
+
+_PAIRED_ALPHA = 0.05
+_PAIRED_TIE_TOL = 1e-9
+
+
+def _scenario_frame(run_dir: Path) -> pd.DataFrame:
+    """Per-scenario metric values for a run: trial mean per record, failed attempts excluded.
+
+    Index is the record (scenario) id; columns are metric, sub-metric and composite names.
+    Errored trials are NaN and skipped by the mean, matching ``scenario_means_for_metric``.
+    """
+    rows, _ = _collect_run_metrics(run_dir)
+    rows = [r for r in rows if not r.get("_is_failed_attempt")]
+    if not rows:
+        return pd.DataFrame()
+    df = pd.DataFrame(rows).drop(columns=["_is_failed_attempt", "trial"], errors="ignore")
+    return df.groupby("record").mean(numeric_only=True)
+
+
+def _paired_comparison_table(
+    frames_a: dict[str, pd.DataFrame],
+    frames_b: dict[str, pd.DataFrame],
+    metrics: list[str],
+    *,
+    seed_key: str,
+    flip_seed: bool = False,
+) -> pd.DataFrame:
+    """Paired scenario-level comparison of system B vs system A for each metric.
+
+    ``frames_a`` / ``frames_b`` map domain -> per-scenario frame (see ``_scenario_frame``).
+    Scenarios are paired on (domain, record id); a scenario is used for a metric only
+    when both systems have a value. ``dropped_a`` / ``dropped_b`` count scenarios left
+    out because only A / only B lacked a value (errored, missing, or not run), since
+    one-sided drops can bias the difference toward the system that errors more.
+    Domains are weighted equally (each domain's mean delta, averaged), and the
+    bootstrap resamples scenarios within each domain.
+
+    ``seed_key`` identifies the system pair independent of A/B order, and ``flip_seed``
+    is True when A/B are the reverse of that order, so swapping A and B yields the
+    exact mirror image of the result.
+    """
+    rows: list[dict] = []
+    for metric in metrics:
+        a_vals, b_vals, strata = [], [], []
+        dropped_a = dropped_b = 0
+        for domain in sorted(set(frames_a) & set(frames_b)):
+            fa, fb = frames_a[domain], frames_b[domain]
+            col_a = fa[metric] if metric in fa.columns else pd.Series(np.nan, index=fa.index)
+            col_b = fb[metric] if metric in fb.columns else pd.Series(np.nan, index=fb.index)
+            both = pd.concat([col_a.rename("a"), col_b.rename("b")], axis=1, join="outer")
+            dropped_a += int((both["a"].isna() & both["b"].notna()).sum())
+            dropped_b += int((both["b"].isna() & both["a"].notna()).sum())
+            joined = both.dropna()
+            a_vals.extend(joined["a"].tolist())
+            b_vals.extend(joined["b"].tolist())
+            strata.extend([domain] * len(joined))
+        if not a_vals:
+            continue
+
+        a = np.asarray(a_vals, dtype=float)
+        b = np.asarray(b_vals, dtype=float)
+        strata_arr = np.asarray(strata)
+        deltas = b - a
+        seed = run_seed(f"paired:{seed_key}:{metric}")
+        # Bootstrap on the canonical-order deltas so swapping A/B mirrors the CI exactly.
+        canon = -deltas if flip_seed else deltas
+        lo, hi = paired_bootstrap_ci(canon, strata_arr, seed=seed, alpha=_PAIRED_ALPHA)
+        if flip_seed:
+            lo, hi = -hi, -lo
+
+        weights = pd.Series(strata_arr).map(pd.Series(strata_arr).value_counts()).to_numpy()
+        weights = 1.0 / (len(set(strata)) * weights)
+        mean_a = float(a @ weights)
+        mean_b = float(b @ weights)
+        delta = mean_b - mean_a
+
+        lower_better = _is_lower_is_better(metric)
+        oriented = -deltas if lower_better else deltas
+        row = {
+            "metric": metric,
+            "n_pairs": len(deltas),
+            "dropped_a": dropped_a,
+            "dropped_b": dropped_b,
+            "n_domains": len(set(strata)),
+            "mean_a": mean_a,
+            "mean_b": mean_b,
+            "delta": delta,
+            "ci_lower": lo,
+            "ci_upper": hi,
+            "rel_change": delta / abs(mean_a) if abs(mean_a) > _PAIRED_TIE_TOL else None,
+            "b_wins": int((oriented > _PAIRED_TIE_TOL).sum()),
+            "ties": int((np.abs(oriented) <= _PAIRED_TIE_TOL).sum()),
+            "a_wins": int((oriented < -_PAIRED_TIE_TOL).sum()),
+            "lower_is_better": lower_better,
+            "p": paired_permutation_pvalue(canon, strata_arr, seed=seed),
+        }
+        rows.append(row)
+
+    table = pd.DataFrame(rows)
+    if table.empty:
+        return table
+
+    _, holm, _, _ = multipletests(table["p"].to_numpy(dtype=float), alpha=_PAIRED_ALPHA, method="holm")
+    table["p_holm"] = holm
+    # "better": the 95% CI excludes 0 (uncorrected). "holm_significant": survives Holm correction.
+    ci_excludes_zero = (table["ci_lower"] > 0) | (table["ci_upper"] < 0)
+    b_better = (table["delta"] > 0) != table["lower_is_better"]
+    table["better"] = np.where(ci_excludes_zero, np.where(b_better, "B", "A"), "—")
+    table["holm_significant"] = table["p_holm"] < _PAIRED_ALPHA
+    return table
+
+
+_COMPARABILITY_FIELDS: dict[str, Callable[[dict], Any]] = {
+    "Dataset": lambda c: ((c.get("provenance") or {}).get("dataset") or {}).get("sha256") or c.get("dataset_path"),
+    "User simulator": lambda c: c.get("user_simulator"),
+    "Judge models (metric_configs)": lambda c: c.get("metric_configs") or {},
+    "Metrics version": lambda c: (c.get("provenance") or {}).get("metrics_version"),
+}
+_SENSITIVE_KEY_PARTS = ("key", "token", "secret", "password")
+
+
+def _flatten(value: Any, prefix: str = "") -> dict[str, Any]:
+    """Flatten nested dicts to ``{"a.b": leaf}`` so differences can be listed per setting."""
+    if isinstance(value, dict):
+        out: dict[str, Any] = {}
+        for k, v in value.items():
+            out.update(_flatten(v, f"{prefix}.{k}" if prefix else str(k)))
+        return out
+    return {prefix: value}
+
+
+def _short(value: Any) -> str:
+    """Display form of a config value: ``default`` for None, long strings (hashes) cut to 12 chars."""
+    if value is None:
+        return "default"
+    text = str(value)
+    return f"{text[:12]}…" if isinstance(value, str) and len(text) > 40 else text
+
+
+def _config_differences(cfg_a: dict, cfg_b: dict) -> list[str]:
+    """Describe settings that differ between two runs and could make pairing unfair.
+
+    Compares the dataset (by hash, falling back to path), user simulator, judge model
+    overrides and metrics version. Values under sensitive-looking keys are not shown.
+    """
+    diffs: list[str] = []
+    for label, get in _COMPARABILITY_FIELDS.items():
+        flat_a, flat_b = _flatten(get(cfg_a)), _flatten(get(cfg_b))
+        for key in sorted(set(flat_a) | set(flat_b)):
+            va, vb = flat_a.get(key), flat_b.get(key)
+            if va == vb:
+                continue
+            name = f"{label} `{key}`" if key else label
+            if any(part in key.lower() for part in _SENSITIVE_KEY_PARTS):
+                diffs.append(f"{name}: differs")
+            else:
+                diffs.append(f"{name}: A = `{_short(va)}`, B = `{_short(vb)}`")
+    return diffs
+
+
+def _paired_metric_label(metric: str) -> str:
+    if metric in _EVA_COMPOSITE_DISPLAY:
+        return f"[EVA] {_EVA_COMPOSITE_DISPLAY[metric]}"
+    return _format_metric_name(metric)
+
+
+def _render_paired_forest_plot(table: pd.DataFrame) -> None:
+    """Forest plot of oriented deltas (positive = B better) for 0-1 normalized metrics."""
+    plot_df = table[~table["metric"].isin(_NON_NORMALIZED_METRICS)].iloc[::-1]
+    if plot_df.empty:
+        return
+    sign = np.where(plot_df["lower_is_better"], -1.0, 1.0)
+    x = plot_df["delta"].to_numpy() * sign
+    lo = np.where(sign > 0, plot_df["ci_lower"], -plot_df["ci_upper"])
+    hi = np.where(sign > 0, plot_df["ci_upper"], -plot_df["ci_lower"])
+    colors = plot_df["better"].map({"B": "#2E8B57", "A": "#C0392B"}).fillna("#999999").tolist()
+    labels = [_paired_metric_label(m) for m in plot_df["metric"]]
+
+    fig = go.Figure()
+    fig.add_trace(
+        go.Scatter(
+            x=x,
+            y=labels,
+            mode="markers",
+            marker={"color": colors, "size": 9},
+            error_x={"type": "data", "symmetric": False, "array": hi - x, "arrayminus": x - lo, "color": "#888"},
+            customdata=np.stack([plot_df["n_pairs"], lo, hi], axis=1),
+            hovertemplate=(
+                "<b>%{y}</b><br>Δ (B better +): %{x:.3f}<br>95% CI: [%{customdata[1]:.3f}, %{customdata[2]:.3f}]"
+                "<br>Pairs: %{customdata[0]}<extra></extra>"
+            ),
+        )
+    )
+    for xi, label, is_sig in zip(x, labels, plot_df["holm_significant"]):
+        if is_sig:
+            fig.add_annotation(x=xi, y=label, text="★", showarrow=False, yshift=13, font={"size": 14, "color": "#333"})
+    fig.add_vline(x=0, line_dash="dash", line_color="#666")
+    fig.update_layout(
+        xaxis={"title": "← A better   |   B better →", "zeroline": False},
+        yaxis={"automargin": True},
+        height=max(350, 80 + 42 * len(plot_df)),
+        margin={"l": 10, "r": 10, "t": 10, "b": 50},
+        showlegend=False,
+    )
+    st.plotly_chart(fig, width="stretch")
+
+
+def _render_paired_comparison(
+    summary_df_by_domain: pd.DataFrame, ordered_metrics: list[str], avg_across_domains: bool
+) -> None:
+    """Paired bootstrap comparison of two systems at the scenario level."""
+    st.markdown("---")
+    st.markdown("#### Paired Comparison")
+    st.caption(
+        "Pairs the two systems scenario by scenario (trials averaged per scenario) and bootstraps the "
+        "mean difference B − A with a 95% percentile CI. Follows the **Average across domains** toggle: "
+        "when on, scenarios from all shared domains are pooled with each domain weighted equally "
+        "(resampled within domain)."
+    )
+    if summary_df_by_domain.empty:
+        return
+    runs = summary_df_by_domain[["run", "run_output_dir", "system_name", "domain", "run_timestamp"]]
+    systems = sorted(runs["system_name"].unique())
+    if len(systems) < 2:
+        st.info("Select at least two systems in the filters above to compare.")
+        return
+
+    col_a, col_b = st.columns(2)
+    sys_a = col_a.selectbox("System A", systems, index=0, key="paired_a")
+    sys_b = col_b.selectbox("System B", [s for s in systems if s != sys_a], index=0, key="paired_b")
+
+    domains_a = set(runs.loc[runs["system_name"] == sys_a, "domain"])
+    domains_b = set(runs.loc[runs["system_name"] == sys_b, "domain"])
+    common_domains = sorted(domains_a & domains_b)
+    if not common_domains:
+        st.warning(f"**{sys_a}** and **{sys_b}** share no domains, so there are no scenarios to pair.")
+        return
+    if avg_across_domains:
+        domains = common_domains
+        only_one = sorted(domains_a ^ domains_b)
+        if only_one:
+            st.caption(f"Excluded (domain run for only one system): {', '.join(only_one)}")
+    elif len(common_domains) > 1:
+        domains = [st.selectbox("Domain", common_domains, key="paired_domain")]
+    else:
+        domains = common_domains
+
+    # Pick the latest run per (system, domain); warn when older runs are being ignored.
+    def _latest_runs(system: str) -> dict[str, Path]:
+        chosen: dict[str, Path] = {}
+        for domain in domains:
+            cand = runs[(runs["system_name"] == system) & (runs["domain"] == domain)]
+            cand = cand.sort_values("run_timestamp", ascending=False)
+            if len(cand) > 1:
+                st.warning(
+                    f"**{system}** has {len(cand)} runs on **{domain}**; using only the latest "
+                    f"({cand.iloc[0]['run_timestamp']})."
+                )
+            top = cand.iloc[0]
+            chosen[domain] = Path(top["run_output_dir"]) / top["run"]
+        return chosen
+
+    dirs_a, dirs_b = _latest_runs(sys_a), _latest_runs(sys_b)
+
+    for domain in domains:
+        diffs = _config_differences(_load_run_config(dirs_a[domain]), _load_run_config(dirs_b[domain]))
+        if diffs:
+            st.warning(
+                f"**{domain}**: these runs differ in settings that affect scores, so differences may not be "
+                "due to the systems alone:\n- " + "\n- ".join(diffs)
+            )
+
+    available = list(_EVA_BAR_COMPOSITES) + list(ordered_metrics)
+    with st.expander(f"Metrics ({len(available)} available)"):
+        selected_metrics = st.multiselect(
+            "Metrics", available, default=available, format_func=_paired_metric_label, key="paired_metrics"
+        )
+
+    frames_a = {d: _scenario_frame(p) for d, p in dirs_a.items()}
+    frames_b = {d: _scenario_frame(p) for d, p in dirs_b.items()}
+    for domain in domains:
+        ids_a, ids_b = set(frames_a[domain].index), set(frames_b[domain].index)
+        unmatched = len(ids_a ^ ids_b)
+        if unmatched:
+            st.caption(f"{domain}: {len(ids_a & ids_b)} shared scenarios, {unmatched} present in only one system.")
+
+    seed_pair = sorted([sys_a, sys_b])
+    table = _paired_comparison_table(
+        frames_a,
+        frames_b,
+        selected_metrics,
+        seed_key=f"{seed_pair[0]}|{seed_pair[1]}|{','.join(domains)}",
+        flip_seed=seed_pair[0] != sys_a,
+    )
+    if table.empty:
+        st.info("No paired scenario values for the selected metrics.")
+        return
+
+    n_a, n_b = (table["better"] == "A").sum(), (table["better"] == "B").sum()
+    sig_a = (table["holm_significant"] & (table["better"] == "A")).sum()
+    sig_b = (table["holm_significant"] & (table["better"] == "B")).sum()
+    st.markdown(
+        f"**A = {sys_a}**, **B = {sys_b}**. Of {len(table)} metrics, the 95% CI favors B on **{n_b}** "
+        f"(★ {sig_b} after Holm correction) and A on **{n_a}** (★ {sig_a}); no clear difference on "
+        f"**{len(table) - n_a - n_b}**."
+    )
+    st.caption(
+        "Dot color: the 95% CI excludes 0 (green = B better, red = A better, gray = CI includes 0). "
+        "★ marks metrics whose paired permutation p-value is below 0.05 after Holm correction across "
+        "the selected metrics."
+    )
+    _render_paired_forest_plot(table)
+    if table["metric"].isin(_NON_NORMALIZED_METRICS).any():
+        st.caption("Metrics in seconds or counts are left out of the plot because their scales differ; see the table.")
+
+    display = pd.DataFrame(
+        {
+            "Metric": [_paired_metric_label(m) for m in table["metric"]],
+            "Pairs": table["n_pairs"],
+            "Dropped (A / B)": [f"{a} / {b}" for a, b in zip(table["dropped_a"], table["dropped_b"])],
+            "A mean": table["mean_a"],
+            "B mean": table["mean_b"],
+            "Δ (B − A)": table["delta"],
+            "CI low": table["ci_lower"],
+            "CI high": table["ci_upper"],
+            "Rel. Δ": table["rel_change"],
+            "B / tie / A wins": [
+                f"{b} / {t} / {a}" for b, t, a in zip(table["b_wins"], table["ties"], table["a_wins"])
+            ],
+            "Better": table["better"],
+            "p": table["p"],
+            "Holm p": table["p_holm"],
+            "★": np.where(table["holm_significant"], "★", ""),
+        }
+    )
+    fmt = dict.fromkeys(["A mean", "B mean", "Δ (B − A)", "CI low", "CI high"], "{:.3f}")
+    fmt.update({"Rel. Δ": "{:+.1%}", "p": "{:.4f}", "Holm p": "{:.4f}"})
+
+    def _better_color(val: str) -> str:
+        return {"B": "color: #2E8B57; font-weight: 600", "A": "color: #C0392B; font-weight: 600"}.get(val, "")
+
+    styled = display.style.format(fmt, na_rep="—").map(_better_color, subset=["Better"])
+    st.dataframe(styled, hide_index=True, column_config={"Metric": st.column_config.Column(pinned=True)})
+    st.caption(
+        "Dropped (A / B) counts scenarios left out because only A or only B lacked a value; if one side "
+        "drops many more, its harder scenarios may be missing, which biases the difference in its favor. "
+        "Wins count scenarios where each system did better on that metric (direction-aware). "
+        f"{_LOWER_IS_BETTER_PREFIX}marks lower-is-better metrics."
+    )
+    st.download_button(
+        "Download paired comparison CSV",
+        table.to_csv(index=False),
+        file_name=f"paired_{sys_a}_vs_{sys_b}.csv",
+        mime="text/csv",
+        key="paired_csv",
+    )
 
 
 def render_run_overview(run_dir: Path):
