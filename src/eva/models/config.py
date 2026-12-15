@@ -585,6 +585,12 @@ class CascadeSimulatorConfig(BaseModel):
         "phrases.json (phrases by language code) rendered in the caller's voice and/or male/ and female/ folders of WAVs. A comma-separated "
         "env value is accepted; empty disables them.",
     )
+    back_channel_ramp_updates: int = Field(
+        250,
+        ge=1,
+        description="Sets how often back-channel sounds play: a sound's chance per transcript update is its "
+        "updates since it last played over this, capped at 0.5, and it cannot play below 0.2. Higher is rarer.",
+    )
     forced_interruption_every_turns: int | None = Field(
         None,
         ge=1,
@@ -598,7 +604,7 @@ class CascadeSimulatorConfig(BaseModel):
         15, ge=1, description="Transcript updates into a forced turn before its decisions are forced."
     )
     interruption_min_probability: float = Field(
-        0.65,
+        0.85,
         ge=0,
         le=1,
         description="An interrupt verdict fires only when the decision model's P(interrupt) is at least this; "

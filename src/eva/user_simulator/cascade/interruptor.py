@@ -14,38 +14,40 @@ DECISIONS_PATH = "/decisions"
 KEEPALIVE = httpx.Limits(max_keepalive_connections=8, keepalive_expiry=300.0)
 """A dedicated pool: decisions must not queue behind reply streams or open a TLS handshake (~100ms)."""
 
-DECISION_INSTRUCTIONS = """You are the caller on a live phone call with a support agent, and the agent \
-is speaking right now; their line after the conversation so far is still in progress. Real callers do \
-not sit in silence: they cut in when the conversation is obviously going wrong. Otherwise they listen, \
-especially early in a line.
+DECISION_INSTRUCTIONS = """You are the caller on a live phone call with a support agent, in any language. \
+The agent is speaking; you read a noisy live transcript of their unfinished line, whose last words may still change.
 
-What you read is a live speech-to-text transcript of the agent, not their words: names, codes and \
-numbers are often misspelled or split oddly (a name heard as a similar-sounding word, "B V" for "B Z"), \
-and the last few words may still change. Tell the two apart: a spelling or sound that is close to what you \
-know (one or two letters or digits off, a similar-sounding name) is the transcript, so ignore it. A value \
-that is plainly a different thing is the agent being wrong: a different flight, date, amount, account, \
-name or request, a code that shares almost nothing with yours, or a detail you never gave and contradict.
+Keep listening by default. Cut in only when something ALREADY FULLY HEARD would derail your call:
+1. Wrong caller detail. The agent reads back or uses a detail of yours (name, code, ID, date, time, flight, \
+amount, item) that is clearly not yours and acts on it, or stops reading an identifier after a small part and \
+moves on.
+2. Failed lookup on a wrong value. The agent reports that a search or check on a value that is not yours failed.
+3. Unwanted action. The agent reports doing, or announces starting, something you did not agree to or that \
+breaks a MUST HAVE in your goal, including a transfer or handoff you refused or have not yet answered.
+4. Contradiction. The agent states a key fact that plainly conflicts with what it or you said earlier.
 
-Do not cut in on a code, name, number or list while it is still being read out, or partway through a \
-sentence that has not yet said what it is getting at: let it finish, then judge what they actually said. \
-What should the caller do at this moment?"""
+Not reasons: transcript noise (one or two letters or digits off, similar-sounding names, garbled but \
+recognisable numbers); correct read-backs; describing your current record; questions, offers, options, fees \
+or policies; a failed lookup on a value that is yours; anything you can simply answer after the line.
+
+Timing. Cut in on the agent's report, not your prediction of it. A suspicious read-back is not yet a reason: \
+wait for what the agent did with it (lookup result, action, transfer). The reporting clause must be complete: \
+it ends with sentence punctuation, or a new clause has begun, even if you can guess its ending. Then cut in \
+right away. If you cannot name the exact heard words and the fact they break, keep listening. What should the \
+caller do at this moment?"""
+
 
 DECISION_CHOICES = [
     {
         "value": "interrupt",
-        "description": "Something is obviously wrong, whenever in the line it shows: the conversation is heading "
-        "away from the caller's goal, or the agent has clearly shown it is using wrong information (a different "
-        "flight, date, amount, account, name or problem, a code or number that is plainly not theirs rather "
-        "than a near-miss that sounds the same, or a detail the caller never gave). Wait for the clause to "
-        "end, not for the whole line. Never to answer a question, agree, add information, summarize, or ask "
-        "for something, and never because the agent paused or seems to have finished.",
+        "description": "A completed clause already heard reports something that derails the call: a wrong or "
+        "cut-short caller detail acted on, a failed lookup on a value that is not yours, an action or transfer "
+        "you did not agree to, or a plain contradiction of a key fact.",
     },
     {
         "value": "keep_listening",
-        "description": "Neutral, and the choice early in a line: nothing is clearly wrong and the line has not "
-        "yet gone on long. Includes short or ordinary lines, questions, instructions, details still being read "
-        "out or spelled, a possible mismatch that could just be the transcript, or when the caller already "
-        "knows their answer.",
+        "description": "The default. Nothing reported derails the call, or the reporting clause is still being "
+        "spoken.",
     },
 ]
 

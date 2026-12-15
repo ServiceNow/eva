@@ -64,9 +64,6 @@ decisions can overlap."""
 SOUND_PLAY_MARGIN_SECONDS = 0.5
 """Slack past a sound's own length before giving up on it: one that never finishes means the send
 loop has stopped, and the caller counts as speaking (blocking barge-ins and turns) until it is given up."""
-SOUND_RAMP_UPDATES = 100
-"""A sound's chance per transcript update is its updates since it last played over this: it climbs as the
-agent's line goes on, and starts over once the sound plays."""
 SOUND_MIN_PROBABILITY = 0.2
 """No sound plays while its chance is below this."""
 SOUND_MAX_PROBABILITY = 0.5
@@ -80,7 +77,12 @@ language. Start directly with what you need to say in the language of the conver
 
 You are still the caller, never the agent: say only what the caller needs to correct or ask, in a sentence \
 or two. Do not finish, repeat or summarize the agent's cut-off line (their code, number, list or \
-sentence), and do not take over the agent's job of explaining, summarizing or confirming."""
+sentence), and do not take over the agent's job of explaining, summarizing or confirming.
+
+You heard the agent over a phone line and may have misheard a name, code or number. Do not accuse them \
+of getting it wrong if there is no indication that they did (e.g. a failed lookup); say what you expected instead and ask them to check (for example: "I might have \
+misheard" or equivalent in the conversation language). This still comes after "{opener}": do not begin with an apology or \
+interjection."""
 
 
 @dataclass
@@ -714,13 +716,14 @@ class CascadeUserSimulator(AbstractUserSimulator):
         """The first sound whose roll succeeds, if one may play now; its updates start over.
 
         Sounds play only where a barge-in could start, and one at a time. A sound's chance is its updates
-        since it last played over ``SOUND_RAMP_UPDATES``, capped at ``SOUND_MAX_PROBABILITY``, and it
+        since it last played over ``back_channel_ramp_updates``, capped at ``SOUND_MAX_PROBABILITY``, and it
         cannot play below ``SOUND_MIN_PROBABILITY``. Earlier sounds in the list roll first.
         """
         if self._sound_playing or not self._can_interrupt():
             return None
+        ramp = self.simulator_config.back_channel_ramp_updates
         for sound in self._sounds:
-            probability = min(SOUND_MAX_PROBABILITY, sound.updates / SOUND_RAMP_UPDATES)
+            probability = min(SOUND_MAX_PROBABILITY, sound.updates / ramp)
             if sound.cache and probability >= SOUND_MIN_PROBABILITY and random.random() < probability:
                 sound.updates = 0
                 self._sound_playing = True  # before any await, so no other roll plays over it

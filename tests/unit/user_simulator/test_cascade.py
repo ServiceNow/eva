@@ -1138,7 +1138,7 @@ async def test_sound_is_not_a_turn_or_a_barge_in(tmp_path, monkeypatch):
     simulator._audio_interface.notify_user_utterance_complete.assert_not_called()
 
 
-@pytest.mark.parametrize(("updates", "plays"), [(0, False), (19, False), (20, True), (500, True)])
+@pytest.mark.parametrize(("updates", "plays"), [(0, False), (49, False), (50, True), (500, True)])
 @pytest.mark.asyncio
 async def test_sound_needs_its_minimum_probability(tmp_path, monkeypatch, updates, plays):
     simulator = _sound_simulator(tmp_path, monkeypatch, "keep_listening", _sound(updates=updates))
@@ -1149,7 +1149,7 @@ async def test_sound_needs_its_minimum_probability(tmp_path, monkeypatch, update
 
 
 @pytest.mark.parametrize(
-    ("updates", "roll", "plays"), [(30, 0.29, True), (30, 0.31, False), (500, 0.49, True), (500, 0.51, False)]
+    ("updates", "roll", "plays"), [(75, 0.29, True), (75, 0.31, False), (500, 0.49, True), (500, 0.51, False)]
 )
 @pytest.mark.asyncio
 async def test_sound_chance_climbs_with_updates_and_is_capped(tmp_path, monkeypatch, updates, roll, plays):
