@@ -34,7 +34,7 @@ Share everything below as one archive or a shared folder link.
    - `records/<record_id>/trial_<n>/` for every trial, with transcripts, audit logs, scenario databases, logs, `result.json` and `metrics.json`
    - the `*_failed_attempt_*` directories of conversations that EVA reran
    - the judge prompts and responses (`judge_token_usage/`)
-   - the audio files (`audio_*.wav`); we need them to rescore the audio metrics, such as speech fidelity
+   - a few audio files (`audio_*.wav`) from different domains, so we can listen to the recordings
 4. **Your reported scores.** The headline numbers you claim (at least EVA-A and EVA-X pass@1, pooled and per domain), so we can check them against the outputs.
 5. **Contact.** A person we can reach with questions during verification, and how you would like the submission to be credited.
 
@@ -48,7 +48,8 @@ We check that:
 - the patch only adds the integration code for your system and does not change the benchmark;
 - every scenario and trial is present, and invalid conversations are accounted for;
 - the EVA-A, EVA-X and per-metric scores computed from the per-record `metrics.json` files match the summaries and the scores you reported;
-- the transcripts, tool calls and judge outputs of a sample of conversations are consistent with the scores.
+- the transcripts, tool calls and judge outputs of a sample of conversations are consistent with the scores;
+- the recordings you shared match their transcripts and sound like the system you described.
 
 We may ask for missing files or for a rerun with a more recent `main`. Once a submission is verified, we add it to the leaderboard with the **Third-Party Evaluated** badge and give the numbers we computed. A submission that does not meet these requirements is not listed.
 
