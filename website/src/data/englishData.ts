@@ -9,6 +9,7 @@ interface MultilingualSystem {
   name: string;
   type: SystemStats['type'];
   tables: Record<string, Record<string, MetricBlock>>;
+  third_party?: boolean;
 }
 
 const multilingual = multilingualRaw as unknown as { systems: MultilingualSystem[] };
@@ -28,4 +29,5 @@ export const englishSystems: SystemStats[] = multilingual.systems
     tts: '-',
     clean: system.tables.en,
     perturbation_delta: {},
+    third_party: system.third_party,
   }));

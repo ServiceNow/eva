@@ -73,6 +73,7 @@ function pointsForLanguage(language: string, domain: DomainOrPooled): ScatterPoi
         llm: '-',
         tts: '-',
         note: s.note,
+        third_party: s.third_party,
         plotX: x.point,
         plotY: y.point,
         xLower: x.ci_lower,
