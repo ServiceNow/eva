@@ -8,7 +8,7 @@ This page explains what to run, what to send us, and how we verify a submission.
 
 To be comparable with the other systems on the leaderboard, your run must use the same benchmark code, data and evaluation settings.
 
-- **Code version.** Run from the current release branch (for EVA-Bench 3.0, [`release-3.0.0`](https://github.com/ServiceNow/eva/tree/release-3.0.0)). Results from `main` or another branch can use different metrics or simulation code (`metrics_version` and `simulation_version` in `src/eva/__init__.py`), so we cannot compare them with the leaderboard.
+- **Code version.** Run from the [`main`](https://github.com/ServiceNow/eva/tree/main) branch, and tell us the commit you used. The metrics and simulation code version (`metrics_version` and `simulation_version` in `src/eva/__init__.py`) is recorded with each run, so we can check it against the leaderboard.
 - **Allowed changes.** You may add code that connects EVA to your system, such as a new assistant server under `src/eva/assistant/` and its registration and config. Do not change these:
   - datasets, scenario databases and tool mocks (`data/`)
   - agent configs (`configs/agents/`) and prompts (`configs/prompts/`)
@@ -17,8 +17,8 @@ To be comparable with the other systems on the leaderboard, your run must use th
   - validation thresholds and rerun logic
 
   If your system cannot run without one of these changes, contact us before you run so we can decide whether the results can be listed.
-- **Coverage.** Run all scenarios in all three domains (`airline`, `itsm`, `medical_hr`), with the same number of trials per scenario as the leaderboard (3 for EVA-Bench 3.0, `--num-trials 3`).
-- **Caller and judges.** Keep the release defaults for the user simulator (cascade caller) and for every judge model and judge parameter.
+- **Coverage.** Run all scenarios in all three domains (`airline`, `itsm`, `medical_hr`), with 3 trials per scenario for English (`--num-trials 3`) and 1 trial per scenario for other languages (`--num-trials 1`).
+- **Caller and judges.** Keep the defaults for the user simulator (cascade caller) and for every judge model and judge parameter.
 - **Validation and reruns.** Keep EVA's conversation validation and its automatic reruns of failed conversations. Report every conversation that remains invalid after the reruns. Do not drop or rerun scenarios by hand.
 - **Language.** Say which language(s) you ran (`--language`). The English and multilingual leaderboards are listed separately.
 
@@ -44,13 +44,13 @@ Before you share the outputs, remove any API keys, tokens and internal URLs from
 
 We check that:
 
-- the commit and the `provenance` block in each `config.json` match the release, and that the datasets, agent configs, tool modules and prompts have the release's checksums;
+- the commit in the `provenance` block of each `config.json` is on `main`, and the datasets, agent configs, tool modules and prompts match `main` at that commit;
 - the patch only adds the integration code for your system and does not change the benchmark;
 - every scenario and trial is present, and invalid conversations are accounted for;
 - the EVA-A, EVA-X and per-metric scores computed from the per-record `metrics.json` files match the summaries and the scores you reported;
 - the transcripts, tool calls and judge outputs of a sample of conversations are consistent with the scores.
 
-We may ask for missing files or for a rerun with the release code. Once a submission is verified, we add it to the leaderboard with the **Third-Party Evaluated** badge and give the numbers we computed. A submission that does not meet these requirements is not listed.
+We may ask for missing files or for a rerun with a more recent `main`. Once a submission is verified, we add it to the leaderboard with the **Third-Party Evaluated** badge and give the numbers we computed. A submission that does not meet these requirements is not listed.
 
 ## 4. How to submit
 
