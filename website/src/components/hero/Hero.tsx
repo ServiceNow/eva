@@ -28,6 +28,18 @@ const DOMAINS = [
   },
 ];
 
+const LANGUAGES = [
+  { name: 'English', flag: '🇺🇸' },
+  { name: 'French', flag: '🇫🇷' },
+  { name: 'Spanish', flag: '🇪🇸' },
+  { name: 'German', flag: '🇩🇪' },
+  { name: 'Italian', flag: '🇮🇹' },
+  { name: 'Dutch', flag: '🇳🇱' },
+  { name: 'Japanese', flag: '🇯🇵' },
+  { name: 'Korean', flag: '🇰🇷' },
+  { name: 'Hindi', flag: '🇮🇳' },
+];
+
 export function Hero() {
   return (
     <section id="hero" className="pt-32 pb-20 px-4 sm:px-6 lg:px-8">
@@ -48,9 +60,17 @@ export function Hero() {
           <p className="text-sm sm:text-base font-bold text-[#A78BFA] max-w-3xl mx-auto mb-2.5">
             Tara Bogavelli, Gabrielle Gauthier Melançon, Katrina Stankiewicz, Oluwanifemi Bamgbose, Fanny Riols, Hoang Nguyen, Raghav Mehndiratta, Lindsay Brin, Hari Subramani, Joseph Marinier*
           </p>
-          <p className="text-base sm:text-lg font-semibold text-text-secondary max-w-3xl mx-auto mb-4">
+          <p className="text-base sm:text-lg font-semibold text-text-secondary max-w-3xl mx-auto mb-3">
             ServiceNow AI Research
           </p>
+          <a
+            href="https://aclanthology.org/2026.findings-emnlp.2182/"
+            target="_blank"
+            rel="noopener noreferrer"
+            className="inline-block mb-5 px-3 py-1 rounded-full text-sm font-semibold text-purple-light bg-purple/10 border border-purple/30 hover:bg-purple/20 transition-colors"
+          >
+            EMNLP 2026
+          </a>
           <p className="text-base sm:text-lg text-text-muted max-w-3xl mx-auto mb-14 leading-relaxed">
             An open-source evaluation framework that measures voice agents over complete, multi-turn
             spoken conversations using a realistic bot-to-bot architecture. EVA captures the
@@ -89,6 +109,25 @@ export function Hero() {
                     </div>
                   </div>
                 </div>
+              ))}
+            </div>
+          </div>
+
+          {/* Languages Section */}
+          <div className="flex flex-col">
+            <h3 className="text-xl font-bold text-text-primary text-center mb-2">Languages</h3>
+            <p className="text-sm text-text-secondary text-center mb-4">
+              Every scenario in all three domains is available in {LANGUAGES.length} languages.
+            </p>
+            <div className="flex flex-wrap justify-center gap-2">
+              {LANGUAGES.map(language => (
+                <span
+                  key={language.name}
+                  className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full text-sm text-text-primary bg-bg-secondary border border-border-default"
+                >
+                  <span aria-hidden="true">{language.flag}</span>
+                  {language.name}
+                </span>
               ))}
             </div>
           </div>

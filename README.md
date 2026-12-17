@@ -19,7 +19,7 @@ Using a realistic **bot-to-bot architecture**, EVA runs fully automated evaluati
 - **Metrics** for both EVA-A and EVA-X, fully documented and validated with judge prompts, code, etc.
 - **213 enteprise scenarios** across 3 domains targeting voice-specific failure modes
 - **Results** for 12 cascade and audio-native systems (speech-to-speech models, large audio language models) — see [Experiment Setup](docs/experiment_setup.md) for model configurations.
-- **Perturbation suite** that can apply a wide range of background noises, user accents, simulated connection degradation, and combined perturbations to test voice agents on realistic audio conditions. Accent variants require the ElevenLabs caller.
+- **Perturbation suite** that can apply a wide range of background noises, user accents, simulated connection degradation, and combined perturbations to test voice agents on realistic audio conditions. Accent variants require the ElevenLabs Agents caller.
 
 
 <details>
@@ -85,7 +85,7 @@ pip install -e ".[dev]"
 **Required:**
 - `OPENAI_API_KEY` (or another LLM provider): Powers the assistant LLM and text judge metrics
 - `EVA_MODEL_LIST`: Model deployments that reference your API key (see `.env.example`). Also configurable via `--model-list` CLI flag. Only used for regular LLMs.
-- User simulation: `ELEVENLABS_API_KEY` + agent IDs for the default ElevenLabs caller, or `OPENAI_API_KEY` for the OpenAI Realtime caller
+- User simulation: `ELEVENLABS_API_KEY` (streaming STT) and `CARTESIA_API_KEY` (TTS) for the default cascade caller, plus a caller LLM deployment in `EVA_MODEL_LIST`
 - STT/TTS API key and model: Passed via `EVA_MODEL__STT_PARAMS` / `EVA_MODEL__TTS_PARAMS` (default provider is Cartesia)
 
 **For all metrics:**
@@ -101,10 +101,12 @@ EVA_DEBUG=false                       # Run only 1 record for testing when enabl
 EVA_RECORD_IDS=1.2.1,1.2.2            # Run specific records only (remove to run all records)
 
 # User Simulator Configuration
-EVA_USER_SIMULATOR__PROVIDER=elevenlabs      # elevenlabs | openai_realtime
-EVA_USER_SIMULATOR__MODEL=gpt-realtime-1.5   # Used by openai_realtime
-EVA_USER_SIMULATOR__FEMALE_VOICE=marin       # Used by openai_realtime
-EVA_USER_SIMULATOR__MALE_VOICE=cedar         # Used by openai_realtime
+EVA_USER_SIMULATOR__PROVIDER=cascade         # cascade | openai_realtime | elevenlabs
+EVA_USER_SIMULATOR__MODEL=gpt-6.1-sol        # Caller LLM deployment name (must match EVA_MODEL_LIST)
+EVA_USER_SIMULATOR__STT_MODEL=scribe_v2_realtime  # Streaming STT (ElevenLabs Scribe); needs ELEVENLABS_API_KEY
+EVA_USER_SIMULATOR__TTS_MODEL=sonic-3.6      # Cartesia TTS; needs CARTESIA_API_KEY
+EVA_USER_SIMULATOR__FEMALE_VOICE=f786b574-daa5-4673-aa0c-cbe3e8534c02  # Cartesia voice ID
+EVA_USER_SIMULATOR__MALE_VOICE=a0e99841-438c-4a64-b679-ae501e7d6091    # Cartesia voice ID
 
 # Pipeline Model Configuration (nested under EVA_MODEL__)
 EVA_MODEL__LLM=gpt-5-mini             # LLM model name (must match EVA_MODEL_LIST)
@@ -123,18 +125,20 @@ EVA_LOG_LEVEL=INFO                    # DEBUG | INFO | WARNING | ERROR
 
 See `.env.example` for the complete list of configuration options.
 
-**ElevenLabs Agents is the recommended user simulator.** The OpenAI Realtime caller is available as an experimental alternative for those who want to try it, but has not yet been validated at scale and should be treated as beta.
+#### User simulator
 
-The OpenAI Realtime caller supports behavior, background-noise, and connection-degradation perturbations. Accent variants currently require the ElevenLabs caller because they select dedicated ElevenLabs agents. Both caller providers write `user_simulator_events.jsonl`.
+The **cascade caller** is the default user simulator. It chains three independently configured stages: streaming STT hears the assistant, a text LLM decides what the caller says, and TTS speaks it. Because the caller LLM works in text, metrics have access to the *intended* text the user was trying to say rather than only a transcript of the audio.
 
-#### Known limitations of the OpenAI Realtime caller (beta)
+- **Caller LLM** (`EVA_USER_SIMULATOR__MODEL`) is a deployment name resolved via `EVA_MODEL_LIST`, like the assistant's. Configure a separate deployment if the caller's parameters need to differ from the assistant under test or the judges.
+- **STT** (`EVA_USER_SIMULATOR__STT_MODEL`) must be a streaming model (name ending in `_realtime`) so the caller can hear the assistant as it speaks and interrupt. Requires `ELEVENLABS_API_KEY`.
+- **TTS** (`EVA_USER_SIMULATOR__TTS_MODEL`) and the female/male voice IDs use Cartesia. Requires `CARTESIA_API_KEY`.
 
-Before relying on it for large-scale evaluation, the following should be kept in mind:
+The cascade caller supports behavior, background-noise, and connection-degradation perturbations, and writes `user_simulator_events.jsonl`.
 
-- **Validation metrics** were built for cascade pipelines and may need updates for S2S. `UserBehavioralFidelity` was only validated on ElevenLabs Agents, so it may not catch failure modes specific to GPT-Realtime. GPT-Realtime may also struggle with instruction-following, though user scenarios are generally simple enough that this may not be an issue in practice.
-- **Transcription vs. intent**: with ElevenLabs Agents (Cascade), metrics have access to the *intended* text the user was trying to say. With OpenAI Realtime, only a *transcript* of the audio is available. Transcription errors can be mistaken for behavioral failures by `UserBehavioralFidelity`, or cause downstream issues for metrics like `faithfulness` and `conversation_progression` (e.g. a confirmation number mis-transcribed as "DJLPO" instead of "DJ3LPO" could produce an unjustified faithfulness failure).
-- **Assistant turn transcription** is produced by OpenAI's input audio transcription (Whisper) rather than ElevenLabs ScribeV2.2Realtime. Increased transcription errors on assistant turns could unfairly penalize agents on text-based metrics.
-- **Conversation trace merging** — combining user simulator logs with agent logs to build the turn-by-turn trace is a known source of subtle bugs (delayed or missing transcripts). This new setup has not yet been stress-tested at scale.
+Two alternative callers are available via `EVA_USER_SIMULATOR__PROVIDER`:
+
+- `openai_realtime` (beta): a speech-to-speech caller. It has not been validated at scale; it only exposes a *transcript* of the user's audio (so transcription errors can be mistaken for behavioral failures by `UserBehavioralFidelity`), and assistant turns are transcribed by Whisper.
+- `elevenlabs`: ElevenLabs Agents, which require per-persona agent IDs. It is the only caller that supports accent perturbations and non-English languages.
 
 ### Running EVA
 
@@ -142,14 +146,12 @@ Before relying on it for large-scale evaluation, the following should be kept in
 
 Before a run starts, EVA sends one cheap real request to each configured model (LLM / STT / TTS / audio-LLM) and aborts immediately if any is unreachable or has bad credentials. Pass `--no-preflight` or `EVA_PREFLIGHT=false` to bypass it, and `--preflight-timeout-seconds` or `EVA_PREFLIGHT_TIMEOUT_SECONDS` to tune the per-model timeout (default 20).
 
-#### OpenAI Realtime Caller Smoke Test
+#### Smoke Test
 
-A smoke test is easier to perform with the OpenAI Realtime caller, as it does not require an ElevenLabs agent ID.
-After configuring the assistant pipeline and `OPENAI_API_KEY` in `.env`, run one ITSM record with the OpenAI caller:
+After configuring the assistant pipeline and the cascade caller (`ELEVENLABS_API_KEY`, `CARTESIA_API_KEY`, and a caller LLM in `EVA_MODEL_LIST`) in `.env`, run one ITSM record:
 
 ```bash
-EVA_USER_SIMULATOR__PROVIDER=openai_realtime \
-EVA_USER_SIMULATOR__MODEL=gpt-realtime-1.5 \
+EVA_USER_SIMULATOR__PROVIDER=cascade \
 EVA_DOMAIN=itsm \
 EVA_RECORD_IDS=15 \
 EVA_MAX_CONCURRENT_CONVERSATIONS=1 \
@@ -227,7 +229,7 @@ PYTHONPATH=src python scripts/add_culture_data.py \
 
 See the script's `--help` for the full argument reference.
 
-**2. Add your ElevenLabs agent IDs** — the script adds the variable stubs to `.env.example`; fill in the values in your `.env` (or use the config editor's **User Config** tab):
+**2. (Only if using the `elevenlabs` caller) Add your ElevenLabs agent IDs** — non-English languages currently require `EVA_USER_SIMULATOR__PROVIDER=elevenlabs`; skip this step with the default cascade caller. The script adds the variable stubs to `.env.example`; fill in the values in your `.env` (or use the config editor's **User Config** tab):
 
 ```bash
 EVA_IT_USER_F=your_elevenlabs_agent_id_female
@@ -318,7 +320,7 @@ EVA evaluates agents using a **bot-to-bot audio architecture** — no human list
 
 | Component                           | Role                                                                                                                                                                                                                                                                                         |
 |-------------------------------------|----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
-| 🎭 **User Simulator** (ElevenLabs or OpenAI Realtime) | Plays the role of a caller with a defined goal and persona                                                                                                                                                                                                                   |
+| 🎭 **User Simulator** (cascade STT→LLM→TTS) | Plays the role of a caller with a defined goal and persona                                                                                                                                                                                                                   |
 | 🤖 **Voice Agent** (Pipecat)        | The system under evaluation — supports cascade (STT→LLM→TTS) and speech-to-speech models                                                                                                                                                                                                     |
 | 🔧 **Tool Executor**                | The engine that provides deterministic, reproducible tool responses via custom Python functions. It dynamically queries and modifies a predefined per-scenario database.                                                                                                                     |
 | ✅ **Validators**                    | Automated checks that verify conversations are complete and that the user simulator faithfully reproduced its intended goal — no human annotation required. Conversations that fail validation are automatically regenerated, ensuring only clean, correctly executed runs enter evaluation. |
@@ -388,7 +390,7 @@ eva/
 │   │   ├── tools/             # Python-based tool implementations
 │   │   ├── pipeline/          # Audio/LLM processing pipeline
 │   │   └── services/          # STT/TTS/LLM factories
-│   ├── user_simulator/        # Pluggable ElevenLabs and OpenAI Realtime callers
+│   ├── user_simulator/        # Pluggable cascade (default), OpenAI Realtime, and ElevenLabs callers
 │   ├── metrics/               # Evaluation metrics
 │   │   ├── base.py            # Base metric classes
 │   │   ├── processor.py       # Metrics context processor

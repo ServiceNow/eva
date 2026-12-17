@@ -32,3 +32,15 @@ def test_krisp_dispatch_returns_krisp_class():
     from eva.assistant.krisp_server import KrispAssistantServer
 
     assert _get_server_class("krisp") is KrispAssistantServer
+
+
+def test_openai_live_dispatch_returns_live_class():
+    from eva.assistant.openai_live_server import OpenAILiveAssistantServer
+
+    assert _get_server_class("openai_live") is OpenAILiveAssistantServer
+
+
+def test_unknown_framework_error_lists_openai_live():
+    with pytest.raises(ValueError) as exc_info:
+        _get_server_class("nope")
+    assert "openai_live" in str(exc_info.value)
