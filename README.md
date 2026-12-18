@@ -256,6 +256,10 @@ streamlit run apps/analysis.py
 
 The app reads from the `output/` directory by default and provides three views: cross-run comparison, run overview, and per-record detail (transcripts, audio, metrics, conversation traces). See [`apps/README.md`](apps/README.md) for full documentation.
 
+### Submitting Results to the Leaderboard
+
+Teams can run EVA-Bench on their own systems and submit the results to the leaderboard, where they are listed as **Third-Party Evaluated**. See [`SUBMITTING_RESULTS.md`](SUBMITTING_RESULTS.md) for the run requirements, what to include, and how we verify submissions.
+
 ### Using Docker
 
 ```bash
