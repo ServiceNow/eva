@@ -33,7 +33,6 @@ from pipecat.transports.websocket.fastapi import (
     FastAPIWebsocketParams,
     FastAPIWebsocketTransport,
 )
-from pipecat.turns.user_stop import TurnAnalyzerUserTurnStopStrategy
 from pipecat.turns.user_turn_strategies import UserTurnStrategies
 from pipecat.utils.time import time_now_iso8601
 from pipecat.workers.runner import WorkerRunner
@@ -328,9 +327,6 @@ class PipecatAssistantServer(AbstractAssistantServer):
             vad_stop_secs = VAD_STOP_SECS
             smart_turn_stop_secs = SMART_TURN_STOP_SECS
             if alm_client:
-                TurnAnalyzerUserTurnStopStrategy._maybe_trigger_user_turn_stopped = (
-                    override__maybe_trigger_user_turn_stopped
-                )
                 vad_stop_secs = self.pipeline_config.audio_llm_params.get(
                     "vad_stop_secs", 0.4
                 )  # Longer silence default because we don't have an stt transcript
@@ -354,7 +350,12 @@ class PipecatAssistantServer(AbstractAssistantServer):
             # instead of after pipecat's 5s user_turn_stop_timeout, so a cancelled query is re-run sooner.
             self_endpointing = (self.pipeline_config.stt or "").lower() in self.pipeline_config._SELF_ENDPOINTING_STT
             turn_stop_strategy = create_turn_stop_strategy(
-                turn_stop_cfg, turn_stop_params, smart_turn_stop_secs, close_empty_turns=self_endpointing
+                turn_stop_cfg,
+                turn_stop_params,
+                smart_turn_stop_secs,
+                close_empty_turns=self_endpointing,
+                # Audio-LLM runs have no STT transcript, so don't wait for one to end the turn.
+                wait_for_transcript=not alm_client,
             )
             logger.info(f"Using turn stop strategy: {turn_stop_cfg}")
 
@@ -862,19 +863,3 @@ class PipecatAssistantServer(AbstractAssistantServer):
                 self.agentic_system.save_agent_perf_stats()
             except Exception as e:
                 logger.error(f"Error saving agent perf stats: {e}", exc_info=True)
-
-
-async def override__maybe_trigger_user_turn_stopped(self):
-    """Trigger user turn stopped if conditions are met.
-
-    Conditions:
-    - Don't wait for transcript
-    - Ensure turn analyzer indicates turn is complete
-    - Ensure the timeout has elapsed
-    """
-    if not self._turn_complete:
-        return
-
-    # For non-finalized, only trigger if timeout task has completed
-    if self._timeout_task is None:
-        await self.trigger_user_turn_stopped()
