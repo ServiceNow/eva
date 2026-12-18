@@ -147,9 +147,9 @@ def test_handshake_takes_backend_and_voice_overrides():
     assert session["audio"]["output"]["voice"] == "zuck"
 
 
-def test_handshake_turns_device_directedness_off_in_any_user_mode():
+def test_handshake_audio_input_has_only_documented_fields():
     audio_input = _bare_server()._build_handshake()["session"]["audio"]["input"]
-    assert audio_input["device_directedness"] is False and audio_input["speaker_mode"] == "ANY_USER"
+    assert set(audio_input) == {"format", "turn_detection"}
 
 
 def test_handshake_sets_the_backend_output_budget_and_sequential_tool_calls():

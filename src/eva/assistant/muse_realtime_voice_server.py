@@ -53,10 +53,6 @@ DEFAULT_URL = "wss://api.meta.ai/v1/voice/realtime"
 DEFAULT_BACKEND_MODEL = "muse-ember-1.0"
 DEFAULT_BACKEND_REASONING_EFFORT = "max"
 DEFAULT_VOICE = "jade"
-# Device-directed (-dd) models leave speech they judge not addressed to them unanswered unless the handshake
-# turns that off; the recommended setting off wearables is device-directedness off in any-user mode. The
-# server takes enum fields by name. Models without device-directedness ignore both fields.
-DEVICE_DIRECTEDNESS = {"device_directedness": False, "speaker_mode": "ANY_USER"}
 # Backend settings for every session: the server defaults (8192 output tokens, parallel tool calls on) can cut
 # long max-effort reasoning short.
 BACKEND_SETTINGS = {"max_output_tokens": 16384, "parallel_tool_calls": False}
@@ -187,7 +183,7 @@ class MuseRealtimeVoiceAssistantServer(OpenAIRealtimeAssistantServer):
             "session": {
                 "instructions": self._system_prompt,
                 "audio": {
-                    "input": {"format": pcm, "turn_detection": {}, **DEVICE_DIRECTEDNESS},
+                    "input": {"format": pcm, "turn_detection": {}},
                     "output": {"format": pcm, "voice": s2s.get("voice", DEFAULT_VOICE)},
                 },
                 "delegation": {
