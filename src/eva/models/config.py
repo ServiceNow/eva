@@ -152,7 +152,9 @@ class ModelConfig(BaseModel):
         description=(
             "Audio-LLM parameters (JSON): base_url (required), api_key, model, temperature, "
             "max_tokens, full_audio_context (send every user turn as audio instead of only the "
-            "current turn; removes reliance on transcriptions but grows context quickly)"
+            "current turn; removes reliance on transcriptions but grows context quickly), "
+            "pre_speech_buffer_secs (seconds of audio kept from before the VAD fires and prepended "
+            "to each user turn; default 1.5)"
         ),
     )
 
@@ -902,7 +904,8 @@ class RunConfig(BaseSettings):
         # ── Set default run_id ──
         # self.model.pipeline_parts is only available if self.model is valid, which the above asserts.
         if "run_id" not in self.model_fields_set:
-            suffix = "_".join(v for v in self.model.pipeline_parts.values() if v)
+            # Model names can contain "/" (e.g. "org/model"), which would create a nested directory.
+            suffix = "_".join(v for v in self.model.pipeline_parts.values() if v).replace("/", "_")
             lang = self.language.value
             domain = self.domain.replace("_", "-")
             self.run_id = f"{datetime.now(UTC):%Y-%m-%d_%H-%M-%S.%f}_{domain}_{lang}_{suffix}"
