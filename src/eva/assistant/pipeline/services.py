@@ -27,6 +27,7 @@ from pipecat.services.deepgram.flux.stt import DeepgramFluxSTTService, DeepgramF
 from pipecat.services.deepgram.flux.tts import DeepgramFluxTTSService
 from pipecat.services.deepgram.stt import DeepgramSTTService
 from pipecat.services.deepgram.tts import DeepgramTTSService
+from pipecat.services.elevenlabs.dialogue.tts import ElevenLabsDialogueTTSService
 from pipecat.services.elevenlabs.stt import CommitStrategy, ElevenLabsRealtimeSTTService
 from pipecat.services.elevenlabs.tts import ElevenLabsTTSService
 from pipecat.services.llm_service import LLMService
@@ -483,22 +484,42 @@ def create_tts_service(
         )
 
     elif model_lower == "elevenlabs":
-        logger.info(f"Using ElevenLabs TTS: {params['model']}")
-        if (
-            params["model"] not in ("eleven_multilingual_v2", "eleven_flash_v2_5", "eleven_turbo_v2_5")
-            and language_code != "en"
-        ):
-            raise ValueError(f"ElevenLabs model {params['model']} only supports English language")
-        elevenlabs_settings_kwargs = {
-            k: params[k] for f in dataclasses.fields(ElevenLabsTTSService.Settings) if (k := f.name) in params
+        elevenlabs_model = params["model"]
+        # Flash / Turbo / Multilingual v2 and v2.5 models use the standard TTS endpoint
+        # (ElevenLabsTTSService); Eleven v3 / v4 models use the Text-to-Dialogue endpoint.
+        if "_v2" in elevenlabs_model:
+            logger.info(f"Using ElevenLabs TTS: {elevenlabs_model}")
+            if (
+                elevenlabs_model not in ("eleven_multilingual_v2", "eleven_flash_v2_5", "eleven_turbo_v2_5")
+                and language_code != "en"
+            ):
+                raise ValueError(f"ElevenLabs model {elevenlabs_model} only supports English language")
+            elevenlabs_settings_kwargs = {
+                k: params[k] for f in dataclasses.fields(ElevenLabsTTSService.Settings) if (k := f.name) in params
+            }
+            return ElevenLabsTTSService(
+                api_key=api_key,
+                sample_rate=SAMPLE_RATE,
+                settings=ElevenLabsTTSService.Settings(
+                    voice=params.get("voice_id", "hpp4J3VqNfWAUOO0d1Us"),
+                    language=base_language(language_code),
+                    **elevenlabs_settings_kwargs,
+                ),
+            )
+
+        logger.info(f"Using ElevenLabs Dialogue TTS: {elevenlabs_model}")
+        dialogue_settings_kwargs = {
+            k: params[k]
+            for f in dataclasses.fields(ElevenLabsDialogueTTSService.Settings)
+            if (k := f.name) in params and k not in ("voice", "language")
         }
-        return ElevenLabsTTSService(
+        return ElevenLabsDialogueTTSService(
             api_key=api_key,
             sample_rate=SAMPLE_RATE,
-            settings=ElevenLabsTTSService.Settings(
+            settings=ElevenLabsDialogueTTSService.Settings(
                 voice=params.get("voice_id", "hpp4J3VqNfWAUOO0d1Us"),
                 language=base_language(language_code),
-                **elevenlabs_settings_kwargs,
+                **dialogue_settings_kwargs,
             ),
         )
 
