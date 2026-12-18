@@ -483,6 +483,63 @@ class TestCompleteStreamViaResponsesApi:
         assert len(stats["responses_output_items"]) == 2
 
     @pytest.mark.asyncio
+    async def test_final_answer_restating_commentary_is_not_streamed_or_recorded(self):
+        client = LiteLLMClient(model="gpt-5.2")
+        commentary = _make_message_item("Sorry. What's your number?")
+        commentary.phase = "commentary"
+        final = _make_message_item("Sorry. What's your number?")
+        final.phase = "final_answer"
+        response = _make_mock_response([commentary, final])
+        events = [
+            SimpleNamespace(
+                type="response.output_item.added",
+                item=SimpleNamespace(type="message", id="m1", phase="commentary"),
+            ),
+            SimpleNamespace(type="response.output_text.delta", item_id="m1", delta="Sorry. What's your number?"),
+            SimpleNamespace(
+                type="response.output_item.added",
+                item=SimpleNamespace(type="message", id="m2", phase="final_answer"),
+            ),
+            SimpleNamespace(type="response.output_text.delta", item_id="m2", delta="Sorry. What's your number?"),
+            SimpleNamespace(type="response.completed", response=response),
+        ]
+
+        with patch(
+            "eva.assistant.services.llm.router.get",
+            return_value=_make_mock_router_with_aresponses(self._stream_of(events)),
+        ):
+            out = [item async for item in client.complete_stream([{"role": "user", "content": "hi"}])]
+
+        assert [o for o in out if o[0] == "delta"] == [("delta", "Sorry. What's your number?")]
+        _, (message, stats) = out[-1]
+        assert message == "Sorry. What's your number?"
+        assert len(stats["responses_output_items"]) == 2
+
+    @pytest.mark.asyncio
+    async def test_final_answer_without_commentary_is_streamed(self):
+        client = LiteLLMClient(model="gpt-5.2")
+        final = _make_message_item("Hello.")
+        final.phase = "final_answer"
+        response = _make_mock_response([final])
+        events = [
+            SimpleNamespace(
+                type="response.output_item.added",
+                item=SimpleNamespace(type="message", id="m1", phase="final_answer"),
+            ),
+            SimpleNamespace(type="response.output_text.delta", item_id="m1", delta="Hello."),
+            SimpleNamespace(type="response.completed", response=response),
+        ]
+
+        with patch(
+            "eva.assistant.services.llm.router.get",
+            return_value=_make_mock_router_with_aresponses(self._stream_of(events)),
+        ):
+            out = [item async for item in client.complete_stream([{"role": "user", "content": "hi"}])]
+
+        assert out[0] == ("delta", "Hello.")
+        assert out[-1][1][0] == "Hello."
+
+    @pytest.mark.asyncio
     async def test_missing_completed_event_raises(self):
         client = LiteLLMClient(model="gpt-5.2")
         events = [SimpleNamespace(type="response.output_text.delta", delta="Hi")]
