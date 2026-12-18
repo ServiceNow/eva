@@ -2,7 +2,7 @@
 
 Meta's speech-to-speech API (``wss://api.meta.ai/v1/voice/realtime``, model ``muse-realtime-voice-1.0``)
 runs the speech model and, server-side, a Responses backend (e.g. ``muse-ember-1.0``) that the speech
-model delegates to. Speech events use OpenAI Realtime names inside a ``{"type", "message"}`` envelope,
+model delegates to. Speech events use OpenAI Realtime names inside an ``{"event_id", "type", "message"}`` envelope,
 so this server reuses ``OpenAIRealtimeAssistantServer``'s audio, transcript, turn and latency handling
 and adds:
 
@@ -30,6 +30,7 @@ import json
 import random
 import string
 import time
+import uuid
 from collections.abc import Callable
 from pathlib import Path
 from types import SimpleNamespace
@@ -126,10 +127,11 @@ class _MuseConnection:
         self._on_send = on_send
 
     async def send(self, event: dict[str, Any]) -> None:
-        """Send a client event; the envelope's ``type`` mirrors the event's."""
+        """Send a client event in the API's envelope: a new ``event_id``, and a ``type`` that mirrors the event's."""
         if self._on_send:
             self._on_send(event)
-        await self.ws.send(json.dumps({"type": event["type"], "message": event}, ensure_ascii=False))
+        envelope = {"event_id": f"evt_{uuid.uuid4().hex}", "type": event["type"], "message": event}
+        await self.ws.send(json.dumps(envelope, ensure_ascii=False))
 
     async def _append_audio(self, audio: str) -> None:
         await self.send({"type": "input_audio_buffer.append", "audio": audio})
@@ -412,10 +414,11 @@ class MuseRealtimeVoiceAssistantServer(OpenAIRealtimeAssistantServer):
                         self._retry_tasks.add(task)
                         task.add_done_callback(self._retry_tasks.discard)
                     else:
-                        await conn.send({"type": "delegation.response.create", "delegation_id": delegation_id})
+                        await conn.send({"type": "delegation.response.create"})
             elif status == "completed" and delegation_id in self._delegations_with_outputs:
+                # The event carries no ID: the server steps the delegation its tool outputs belong to.
                 self._delegations_with_outputs.discard(delegation_id)
-                await conn.send({"type": "delegation.response.create", "delegation_id": delegation_id})
+                await conn.send({"type": "delegation.response.create"})
             else:
                 self._delegations_with_outputs.discard(delegation_id)
             if status == "completed":
@@ -429,6 +432,6 @@ class MuseRealtimeVoiceAssistantServer(OpenAIRealtimeAssistantServer):
         """Run the delegation's failed step again after ``delay`` seconds, unless the session has ended."""
         await asyncio.sleep(delay)
         try:
-            await conn.send({"type": "delegation.response.create", "delegation_id": delegation_id})
+            await conn.send({"type": "delegation.response.create"})
         except websockets.ConnectionClosed:
             logger.info(f"Delegation {delegation_id} retry dropped: the session has ended")

@@ -206,7 +206,9 @@ async def test_connection_wraps_client_events_and_appends_audio():
     ws = _Conn()
     conn = _MuseConnection(SimpleNamespace(send=ws.send))
     await conn.input_audio_buffer.append(audio="AAAA")
-    assert json.loads(ws.sent[0]) == {
+    frame = json.loads(ws.sent[0])
+    assert frame.pop("event_id").startswith("evt_")
+    assert frame == {
         "type": "input_audio_buffer.append",
         "message": {"type": "input_audio_buffer.append", "audio": "AAAA"},
     }
@@ -271,7 +273,7 @@ async def test_tool_calls_run_eva_tools_then_step_the_delegation_once():
                 "output": {"type": "text", "value": json.dumps({"status": "success", "name": "get_flight"})},
             },
         },
-        {"type": "delegation.response.create", "delegation_id": "d1"},
+        {"type": "delegation.response.create"},
     ]
 
 
@@ -281,7 +283,7 @@ async def test_failed_steps_are_retried_up_to_the_limit():
     failed = {"type": "delegation.response.done", "delegation_id": "d1", "status": "failed", "error": {"message": "x"}}
     for _ in range(MAX_STEP_RETRIES + 1):
         await srv._handle_delegation_event(failed, conn)
-    assert conn.sent == [{"type": "delegation.response.create", "delegation_id": "d1"}] * MAX_STEP_RETRIES
+    assert conn.sent == [{"type": "delegation.response.create"}] * MAX_STEP_RETRIES
 
 
 async def test_a_retried_step_with_tool_outputs_ends_the_delegation_when_it_completes():
@@ -309,7 +311,7 @@ async def test_a_completed_step_gives_the_next_step_all_its_retries():
     completed = {"type": "delegation.response.done", "delegation_id": "d1", "status": "completed"}
     for event in [failed] * MAX_STEP_RETRIES + [completed] + [failed] * MAX_STEP_RETRIES:
         await srv._handle_delegation_event(event, conn)
-    assert conn.sent == [{"type": "delegation.response.create", "delegation_id": "d1"}] * (2 * MAX_STEP_RETRIES)
+    assert conn.sent == [{"type": "delegation.response.create"}] * (2 * MAX_STEP_RETRIES)
 
 
 async def test_delegations_are_logged_as_gpt_live_logs_them():
@@ -376,4 +378,4 @@ async def test_rate_limited_steps_back_off_then_give_up(monkeypatch):
         await srv._handle_delegation_event(limited, conn)
     await asyncio.gather(*srv._retry_tasks)
     assert delays == list(RATE_LIMIT_RETRY_DELAYS_S)
-    assert conn.sent == [{"type": "delegation.response.create", "delegation_id": "d1"}] * len(RATE_LIMIT_RETRY_DELAYS_S)
+    assert conn.sent == [{"type": "delegation.response.create"}] * len(RATE_LIMIT_RETRY_DELAYS_S)
