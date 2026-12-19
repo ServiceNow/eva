@@ -621,6 +621,7 @@ class RunConfig(BaseSettings):
         "cartesia",
         "phonic",
         "openai_live",
+        "muse_realtime_voice",
     ] = Field(
         "pipecat",
         description=(
@@ -634,6 +635,7 @@ class RunConfig(BaseSettings):
             "'cartesia': Cartesia Managed Agents over a WebSocket connection."
             "'phonic': Phonic speech-to-speech API via the phonic SDK."
             "'openai_live': OpenAI GPT-Live API (gpt-live-1) with Responses delegation."
+            "'muse_realtime_voice': Muse Realtime Voice (Meta voice API) with a server-side Responses backend."
         ),
     )
 
