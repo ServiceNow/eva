@@ -981,7 +981,15 @@ def complete_onboarding_task(params: dict, db: dict, call_index: int) -> dict:
     if not emp:
         return _employee_not_found(p.employee_id)
 
-    tasks = emp.get("onboarding_checklist", {}).get("tasks", {})
+    checklist = emp.get("onboarding_checklist")
+    if not checklist:
+        return {
+            "status": "error",
+            "error_type": "checklist_not_found",
+            "message": f"No onboarding checklist found for {p.employee_id}",
+        }
+
+    tasks = checklist.get("tasks") or {}
     if p.task_code not in tasks:
         return {
             "status": "error",
