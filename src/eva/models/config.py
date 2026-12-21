@@ -622,6 +622,7 @@ class RunConfig(BaseSettings):
         "phonic",
         "krisp",
         "openai_live",
+        "muse_realtime_voice",
     ] = Field(
         "pipecat",
         description=(
@@ -636,6 +637,7 @@ class RunConfig(BaseSettings):
             "'phonic': Phonic speech-to-speech API via the phonic SDK."
             "'krisp': Krisp Managed Voice Agent over its media stream."
             "'openai_live': OpenAI GPT-Live API (gpt-live-1) with Responses delegation."
+            "'muse_realtime_voice': Muse Realtime Voice (Meta voice API) with a server-side Responses backend."
         ),
     )
 

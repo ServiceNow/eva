@@ -132,6 +132,9 @@ class LLMClient:
                     "model": self.model,
                     "messages": messages,
                     "timeout": self.timeout,
+                    # litellm>=1.108 raises on sampling params a model ignores (e.g. temperature on
+                    # gemini-3.8-flash) instead of dropping them, which failed every speech fidelity call.
+                    "drop_params": True,
                 }
                 # Merge model params (temperature, max_tokens, top_p, etc.)
                 kwargs.update(self.params)
