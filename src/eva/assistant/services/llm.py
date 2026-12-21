@@ -482,6 +482,7 @@ class LiteLLMClient:
         reasoning_summary: str | None = None
         tool_calls: list[ChatCompletionMessageToolCall] = []
         output_items_for_next_turn: list[dict[str, Any]] = []
+        saw_commentary = False
 
         for item in response.output:
             if item.type == "reasoning":
@@ -494,9 +495,18 @@ class LiteLLMClient:
                     reasoning_summary = getattr(item, "encrypted_content", None)
                 output_items_for_next_turn.append(item.model_dump(exclude_none=True))
             elif item.type == "message":
-                for c in item.content:
-                    if hasattr(c, "text") and c.text:
-                        text_content += c.text
+                phase = getattr(item, "phase", None)
+                # The model may send a "commentary" preamble and then restate it in a "final_answer"
+                # message. Keep the commentary (it is what gets spoken) and drop the restatement
+                # from the recorded text. Both items are still threaded into the next turn below.
+                if phase == "final_answer" and saw_commentary:
+                    logger.debug("Skipping final_answer text: a commentary message was already spoken")
+                else:
+                    for c in item.content:
+                        if hasattr(c, "text") and c.text:
+                            text_content += c.text
+                if phase == "commentary":
+                    saw_commentary = True
                 output_items_for_next_turn.append(item.model_dump(exclude_none=True))
             elif item.type == "function_call":
                 tool_calls.append(
@@ -617,17 +627,28 @@ class LiteLLMClient:
                 start_time = time.time()
                 stream = await router.get().aresponses(**kwargs)
                 final_response = None
+                # Phase of each streamed message item, so a "final_answer" that restates an earlier
+                # "commentary" message is not spoken a second time.
+                message_phases: dict[str, str | None] = {}
+                saw_commentary = False
                 async for event in stream:
                     event_type = getattr(event, "type", None)
                     if event_type == "response.output_text.delta":
                         text = getattr(event, "delta", None)
-                        if text:
+                        if text and not (
+                            saw_commentary and message_phases.get(getattr(event, "item_id", None)) == "final_answer"
+                        ):
                             first_token = True
                             yield ("delta", text)
-                    elif event_type == "response.output_item.added" and (
-                        getattr(getattr(event, "item", None), "type", None) == "function_call"
-                    ):
-                        if not tool_call_started:
+                    elif event_type == "response.output_item.added":
+                        added = getattr(event, "item", None)
+                        added_type = getattr(added, "type", None)
+                        if added_type == "message":
+                            phase = getattr(added, "phase", None)
+                            message_phases[getattr(added, "id", None)] = phase
+                            if phase == "commentary":
+                                saw_commentary = True
+                        elif added_type == "function_call" and not tool_call_started:
                             tool_call_started = True
                             yield ("tool_call_start", None)
                     elif event_type in ("response.completed", "response.incomplete"):

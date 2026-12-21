@@ -69,6 +69,10 @@ def _get_server_class(framework: str, s2s_provider: str | None = None) -> type[A
         from eva.assistant.phonic_server import PhonicAssistantServer
 
         return PhonicAssistantServer
+    elif framework == "krisp":
+        from eva.assistant.krisp_server import KrispAssistantServer
+
+        return KrispAssistantServer
     elif framework == "openai_live":
         from eva.assistant.openai_live_server import OpenAILiveAssistantServer
 
@@ -81,7 +85,7 @@ def _get_server_class(framework: str, s2s_provider: str | None = None) -> type[A
         raise ValueError(
             f"Unknown framework: {framework!r}. "
             "Supported: pipecat, openai_realtime, gemini_live, elevenlabs, grok_voice, smallest_hydra, cartesia, phonic, "
-            "openai_live, muse_realtime_voice"
+            "krisp, openai_live, muse_realtime_voice"
         )
 
 
