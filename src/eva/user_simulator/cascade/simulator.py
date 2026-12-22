@@ -30,11 +30,13 @@ logger = get_logger(__name__)
 
 TURN_SETTLE_SECONDS = 1.0
 """Assistant silence required before the caller replies."""
-TRANSCRIPT_WAIT_SECONDS = 2.5
+TRANSCRIPT_WAIT_SECONDS = 10.0
 """How long after a commit to wait for the final transcript before failing the call.
 
-The commit is sent at the start of the pause, so this leaves about 1.5s past ``TURN_SETTLE_SECONDS``
-for a slow final. Scribe usually answers within a few hundred ms; only a stalled final costs this wait."""
+Only regular turns wait on the final (barge-ins take the partial), and a late final just delays the
+caller's reply, so this is a guard against a final that never arrives, not a latency budget. It is
+generous so a slow STT final or an event-loop stall under concurrency does not fail the call.
+Finals usually arrive within a few hundred ms; only a stalled final costs this wait."""
 INACTIVITY_TIMEOUT_SECONDS = 120.0
 """Assistant silence that ends the call, matching ElevenLabsUserSimulator's 12 keep-alives."""
 PLAYBACK_DRAIN_SECONDS = 15.0
@@ -447,6 +449,9 @@ class CascadeUserSimulator(AbstractUserSimulator):
         try:
             await asyncio.wait_for(self._stt.committed_event.wait(), timeout=max(remaining, 0))
         except TimeoutError:
+            # After an event-loop stall the timer can fire before an already-arrived final is processed.
+            if self._stt.committed_event.is_set():
+                return self._stt.take()
             # Acting on the partial would answer a cut-off line; failing lets the call be rerun.
             raise RuntimeError(f"No final transcript within {TRANSCRIPT_WAIT_SECONDS}s of the commit") from None
         return self._stt.take()
