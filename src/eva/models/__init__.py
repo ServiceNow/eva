@@ -12,7 +12,6 @@ from eva.models.config import (
     RunConfig,
 )
 from eva.models.record import (
-    AgentOverride,
     EvaluationRecord,
     GroundTruth,
     ToolMock,
@@ -33,7 +32,6 @@ __all__ = [
     "ToolMock",
     "ToolMockMatch",
     "ToolMockDatabase",
-    "AgentOverride",
     # Config models
     "RunConfig",
     "ModelConfig",

@@ -96,14 +96,6 @@ class GroundTruth(BaseModel):
     )
 
 
-class AgentOverride(BaseModel):
-    """Override agent configuration for a specific record."""
-
-    instructions: str | None = Field(None, description="Override agent instructions")
-    tools_enabled: list[str] | None = Field(None, description="Subset of tools to enable")
-    personality: str | None = Field(None, description="Override agent personality")
-
-
 class EvaluationRecord(BaseModel):
     """A single test case for voice agent evaluation."""
 
@@ -131,8 +123,6 @@ class EvaluationRecord(BaseModel):
     )
 
     ground_truth: GroundTruth = Field(default_factory=GroundTruth, description="Expected outcomes for evaluation")
-
-    agent_override: AgentOverride | None = Field(None, description="Override agent configuration for this record")
 
     # Metadata
     category: str | None = Field(None, description="Category for grouping, e.g., 'hr_pto', 'it_support'")
