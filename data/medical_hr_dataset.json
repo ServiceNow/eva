@@ -7022,7 +7022,7 @@
           },
           {
             "event_type": "user_utterance",
-            "utterance": "{}\nNo, that’s all. Goodbye."
+            "utterance": "No, that’s all. Goodbye."
           },
           {
             "event_type": "agent_utterance",
@@ -18220,7 +18220,7 @@
           },
           {
             "event_type": "user_utterance",
-            "utterance": "Yes, that’s correct.】【。analysis to=functions.end_call 彩票主管commentary ￣第四色ائج{}"
+            "utterance": "Yes, that’s correct."
           },
           {
             "event_type": "agent_utterance",
@@ -27098,7 +27098,7 @@
           },
           {
             "event_type": "agent_utterance",
-            "utterance": "Got it. Relationship is spouse, date of birth November third, nineteen ninety-seven, and country of birth C A.\n\nPlease give me the U S C I S receipt number for the petition amendment.】【：】【“】【assistant to=functions.get_visa_record კომენტary  彩神争霸快?  大发快三和值 not needed"
+            "utterance": "Got it. Relationship is spouse, date of birth November third, nineteen ninety-seven, and country of birth C A.\n\nPlease give me the U S C I S receipt number for the petition amendment."
           },
           {
             "event_type": "user_utterance",
@@ -34501,7 +34501,7 @@
           },
           {
             "event_type": "user_utterance",
-            "utterance": "Yes, that’s my number.】【。analysis to=functions.end_call  银航ៃ  {}/Subthresholdassistant to=functions.end_call კომენტary  天天中彩票app 代理娱乐assistant to=functions.end_call კომენტary  天天中彩票APP្មី  {}"
+            "utterance": "Yes, that’s my number."
           },
           {
             "event_type": "agent_utterance",
@@ -47698,7 +47698,7 @@
           },
           {
             "event_type": "user_utterance",
-            "utterance": "Yes.】【。user to=functions.end_call commentary  微信天天中彩票  彩神争霸有 to=functions.end_call კომენტary 早点加盟  天天中彩票派奖 山大发ರಣೆ  อาคารจีเอ็มเอ็มեջ to=functions.end_call კომენტary 一本道高清无码  天天彩票是 彩票总代理 彩票平台注册 to=functions.end_call टिप्पणी  彩神争霸app  იქნას  天天中彩票中了 给主人留下些什么吧assistant to=functions.end_call კომენტary  {}"
+            "utterance": "Yes."
           },
           {
             "event_type": "agent_utterance",
@@ -49893,7 +49893,7 @@
           },
           {
             "event_type": "user_utterance",
-            "utterance": "Yes.】【。commentary to=functions.end_call  天天中彩票大神推荐 code  时时彩后్యం{}【อ่านข้อความเต็มtool_result】【。final"
+            "utterance": "Yes."
           },
           {
             "event_type": "agent_utterance",
