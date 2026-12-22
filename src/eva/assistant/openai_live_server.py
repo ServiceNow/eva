@@ -6,28 +6,27 @@ and has no turn events, so conversation turns, interruptions and response latenc
 are derived by ``TurnTracker`` from transcript fragments, audio loudness and the
 simulator's speech events.  Tools run behind Responses delegation: the voice model
 delegates, a backend Responses model picks tools, and tool calls are executed
-locally through the shared ToolExecutor.
+locally through the shared ToolExecutor.  Prompts, configuration, the backend step
+loop, records and the event log come from ``DelegationAssistantServer``.
 """
 
 import asyncio
 import base64
 import json
+import re
 import time
 from dataclasses import dataclass
-from pathlib import Path
 from typing import Any, Literal
 
 import numpy as np
 import uvicorn
-import yaml
 from fastapi import FastAPI, WebSocket, WebSocketDisconnect
-from openai import AsyncOpenAI
+from openai import AsyncOpenAI, Omit
 
-from eva.assistant.base_server import AbstractAssistantServer
+from eva.assistant.delegation_server import ASSISTANT_TURN_QUIET_MS, DelegationAssistantServer
 from eva.assistant.openai_realtime_server import MULAW_CHUNK_DURATION_S, MULAW_CHUNK_SIZE, USER_ACTIVE_GUARD_S
 from eva.assistant.pipeline.observers import FrameworkLogWriter, MetricsLogWriter
 from eva.assistant.speech_tail import SpeechTailRecorder
-from eva.models.agents import AgentConfig
 from eva.utils.audio_utils import (
     create_twilio_media_message,
     mulaw_8k_to_pcm16_24k,
@@ -35,7 +34,6 @@ from eva.utils.audio_utils import (
     pcm16_24k_to_mulaw_8k,
     sync_buffer_to_position,
 )
-from eva.utils.culture import get_language_addendum
 from eva.utils.logging import get_logger
 
 logger = get_logger(__name__)
@@ -45,112 +43,18 @@ TICK_INTERVAL_S = 0.1
 
 # GPT-Live is configured for 24 kHz 16-bit mono PCM, matching the EVA recording rate.
 LIVE_SAMPLE_RATE = 24000
-
-_FRONTEND_KEY = "frontend_instructions"
-_BACKEND_KEY = "backend_instructions"
-
-
-BACKCHANNEL_POLICIES = {
-    "off": "Don't use backchannels.",
-    "auto": (
-        "Use moderate backchannels, they should be realistic and not compete with the main response "
-        "and not compete with the user response."
-    ),
-}
-BACKCHANNEL_PLACEHOLDER = "{backchannel_policy}"
-
-
-def with_current_date(prompt: str, current_date_time: str) -> str:
-    """Prefix a prompt with today's date, as the other assistant servers' system prompts do."""
-    return f"Today is {current_date_time}.\n\n{prompt}"
-
-
-def load_live_prompts(agent_config_path: str | Path) -> tuple[str, str]:
-    """Load the (frontend, backend) prompts for an agent from ``configs/agents/gpt-live/``.
-
-    The file sits in a ``gpt-live/`` directory next to the agent YAML and shares its filename.
-    """
-    agent_path = Path(agent_config_path)
-    live_path = agent_path.parent / "gpt-live" / agent_path.name
-    if not live_path.is_file():
-        raise ValueError(
-            f"No GPT-Live prompt file at {live_path} (expected in a gpt-live/ directory next to {agent_path})"
-        )
-
-    with open(live_path, encoding="utf-8") as f:
-        data = yaml.safe_load(f)
-    if not isinstance(data, dict):
-        raise ValueError(f"{live_path} must be a YAML mapping with {_FRONTEND_KEY} and {_BACKEND_KEY}")
-
-    prompts = []
-    for key in (_FRONTEND_KEY, _BACKEND_KEY):
-        value = data.get(key)
-        if not isinstance(value, str) or not value.strip():
-            raise ValueError(f"{live_path} is missing a non-empty '{key}'")
-        prompts.append(value)
-    return prompts[0], prompts[1]
-
-
-def build_live_instructions(agent_config_path: str | Path, language: str, backchanneling: str) -> tuple[str, str]:
-    """Return the (frontend, backend) instructions GPT-Live receives, without the date prefix.
-
-    Fills the backchannel policy and appends the run's language addendum to both prompts: the same
-    addendum the other pipelines get through ``agent.instructions``. The metrics runner calls this too,
-    so judges see the instructions the Live models were given.
-    """
-    frontend, backend = load_live_prompts(agent_config_path)
-    frontend = frontend.replace(BACKCHANNEL_PLACEHOLDER, BACKCHANNEL_POLICIES[backchanneling])
-    addendum = get_language_addendum(language)
-    if addendum:
-        frontend = f"{frontend.rstrip()}\n\n{addendum}"
-        backend = f"{backend.rstrip()}\n\n{addendum}"
-    return frontend, backend
-
-
-def format_live_instructions_for_judge(frontend: str, backend: str) -> str:
-    """Combine the two Live prompts into one agent-instructions text for judge metrics."""
-    return (
-        "## Voice model instructions (speaks with the user and decides when to delegate)\n"
-        f"{frontend.strip()}\n\n"
-        "## Delegation model instructions (backend model that picks and calls tools; the voice model speaks its result)\n"
-        f"{backend.strip()}"
-    )
-
-
-def build_function_tools(agent: AgentConfig) -> list[dict]:
-    """Convert agent tools to the flat function-tool format used in ``delegation.responses.tools``."""
-    return [
-        {
-            "type": "function",
-            "name": tool.function_name,
-            "description": f"{tool.name}: {tool.description}",
-            "parameters": {
-                "type": "object",
-                "properties": tool.get_parameter_properties(),
-                "required": tool.get_required_param_names(),
-            },
-        }
-        for tool in agent.tools
-    ]
-
-
-def optional_param_names(agent: AgentConfig) -> dict[str, set[str]]:
-    """Optional parameter names per tool function name."""
-    return {
-        tool.function_name: {p if isinstance(p, str) else p.name for p in tool.optional_parameters}
-        for tool in agent.tools
+# Not written to provider_events.jsonl: audio (saved as WAV files) and per-token deltas, including the
+# backend's (inside response.event).
+UNLOGGED_EVENT_TYPES = frozenset(
+    {
+        "session.input_audio.append",
+        "session.output_audio.delta",
+        "session.input_transcript.delta",
+        "session.output_transcript.delta",
+        "response.output_text.delta",
+        "response.function_call_arguments.delta",
     }
-
-
-def drop_empty_optional_args(arguments: dict, optional: set[str]) -> tuple[dict, list[str]]:
-    """Remove optional arguments the backend model sent as "" or null.
-
-    The delegation model fills optional parameters it means to omit with empty strings (for example
-    ``rebook_flight(flight_number="")``), which the tools reject as invalid values; it then retried the
-    same call 26 times in one trial. Empty required arguments are kept so the tool reports them.
-    """
-    dropped = [k for k, v in arguments.items() if k in optional and v in ("", None)]
-    return {k: v for k, v in arguments.items() if k not in dropped}, dropped
+)
 
 
 def build_session_config(
@@ -195,7 +99,7 @@ def build_session_config(
 # Turn-tracker tuning. These are first guesses, to be tuned after the first real run.
 LOUD_RMS_THRESHOLD = 200.0  # RMS (int16 units) above which received assistant audio counts as speech
 SPEAKING_HOLD_MS = 500  # assistant counts as speaking this long after its last loud chunk or transcript delta
-ASSISTANT_QUIET_FLUSH_MS = 1500  # quiet time after which an open assistant turn is flushed
+ASSISTANT_QUIET_FLUSH_MS = ASSISTANT_TURN_QUIET_MS  # quiet time after which an open assistant turn is flushed
 USER_QUIET_FLUSH_MS = 1200  # input-transcript quiet time (after the user stopped) before the user turn is flushed
 INTERRUPT_TAIL_MS = 1000  # how long an interrupted assistant turn stays open for late transcript fragments
 USER_MERGE_WINDOW_MS = 2000  # a transcript-less speech start older than this is not merged into the next one
@@ -246,12 +150,22 @@ _IN_DELTA_SENTENCE_END_BY_LANGUAGE = {"ja": ("。", "！", "？", "｡")}
 _TRAILING_CLOSERS = "\"'”’」』）)】]»"
 
 
+# Single letters each followed by a period, at the end of the text: "a.m.", "p.m.", "U.S.".
+_DOTTED_ABBREVIATION = re.compile(r"(?:^|[^\w.])(?:\w\.){2,}$")
+
+
 def _base_language(language: str) -> str:
     return language.split("-")[0].lower()
 
 
 def _ends_sentence(text: str, marks: tuple[str, ...]) -> bool:
-    return text.rstrip().rstrip(_TRAILING_CLOSERS).rstrip().endswith(marks)
+    """Whether ``text`` ends a sentence.
+
+    A dotted abbreviation ("4 p.m.", "U.S.") does not: the sentence may go on ("...by 4 p.m. and confirm the
+    cost"). If it did end there, the quiet flush still ends the turn.
+    """
+    text = text.rstrip().rstrip(_TRAILING_CLOSERS).rstrip()
+    return text.endswith(marks) and not _DOTTED_ABBREVIATION.search(text)
 
 
 def _sentence_split_index(text: str, marks: tuple[str, ...]) -> int:
@@ -551,7 +465,7 @@ def _now_ms() -> int:
     return int(time.time() * 1000)
 
 
-class OpenAILiveAssistantServer(AbstractAssistantServer):
+class OpenAILiveAssistantServer(DelegationAssistantServer):
     """Assistant server backed by the OpenAI GPT-Live API with Responses delegation.
 
     Exposes a local WebSocket at ``ws://localhost:{port}/ws`` using the Twilio frame format so the
@@ -560,33 +474,21 @@ class OpenAILiveAssistantServer(AbstractAssistantServer):
     """
 
     _service_name: str = "OpenAI Live"
+    # The voice model delegates by generating this token.
+    _delegate_action = "generate <|SpawnThinking|>"
+    _unlogged_event_types = UNLOGGED_EVENT_TYPES
 
     def __init__(self, **kwargs: Any) -> None:
         super().__init__(**kwargs)
-
-        s2s_params = self.pipeline_config.s2s_params or {}
-        for key in ("model", "api_key", "delegation_model"):
-            if not s2s_params.get(key):
-                raise ValueError(f"s2s_params.{key} is required for {self._service_name}")
-        self._model: str = s2s_params["model"]
         self._audio_sample_rate = LIVE_SAMPLE_RATE
-
-        frontend, backend = build_live_instructions(
-            self.agent_config_path, self.language, self.pipeline_config.backchanneling
-        )
-        self._frontend_instructions = with_current_date(frontend, self.current_date_time)
-        self._backend_instructions = with_current_date(backend, self.current_date_time)
-        self._tools: list[dict] = build_function_tools(self.agent)
-        self._optional_params: dict[str, set[str]] = optional_param_names(self.agent)
 
         self._tracker = TurnTracker(language=self.language)
         self._started = asyncio.Event()
         # Per-session flags so the first audio chunk / transcript is logged once (diagnosing a silent start).
         self._logged_first_audio = False
         self._logged_first_transcript = False
-        # delegation id -> monotonic time its delegation.created arrived, to log how long the backend took.
-        self._delegation_started: dict[str | None, float] = {}
-        self._pending_calls: dict[str | None, list[tuple[str, str, dict, asyncio.Task]]] = {}
+        # delegation id -> the backend's latest answer text, for its step record.
+        self._backend_text: dict[str | None, str] = {}
         self._stream_sid: str = ""
         self._user_speaking = False
         # Monotonic time of the last real user-audio frame appended; guards against padding the user
@@ -603,12 +505,12 @@ class OpenAILiveAssistantServer(AbstractAssistantServer):
             model=self._model,
             frontend_instructions=self._frontend_instructions,
             backend_instructions=self._backend_instructions,
-            delegation_model=s2s["delegation_model"],
-            tools=self._tools,
+            delegation_model=self._delegation_model,
+            tools=self._delegation_tools,
             voice=s2s.get("voice", "marin"),
-            reasoning_effort=s2s.get("delegation_reasoning_effort"),
+            reasoning_effort=self._delegation_reasoning_effort,
             acknowledgement_delay_ms=s2s.get("acknowledgement_delay_ms"),
-            parallel_tool_calls=self.pipeline_config.parallel_tool_calls,
+            parallel_tool_calls=self._delegation_parallel_tool_calls,
         )
 
     async def start(self) -> None:
@@ -689,11 +591,33 @@ class OpenAILiveAssistantServer(AbstractAssistantServer):
             raise RuntimeError(
                 f"{self._service_name} did not send session.started within {SESSION_START_TIMEOUT_S:.0f}s"
             ) from None
-        await conn.session.commentary.append(
-            content=f"The call has just connected. Greet the caller now by saying: '{self.initial_message}'",
-            delegation_id=None,
-        )
+        await self._send_greeting(conn)
         logger.info(f"{self._service_name} greeting sent: {self.initial_message!r}")
+
+    def _log_client_events(self, conn: Any) -> None:
+        """Write every event sent on ``conn`` to the event log: the SDK's resources all send through ``conn.send``."""
+        send = getattr(conn, "send", None)
+        if send is None:
+            return
+
+        async def logged_send(event: Any) -> None:
+            data = event.to_dict() if hasattr(event, "to_dict") else dict(event)
+            # The SDK's resources pass unset optional fields (event_id) as the Omit sentinel.
+            self._log_provider_event("client", {k: v for k, v in data.items() if not isinstance(v, Omit)})
+            await send(event)
+
+        conn.send = logged_send
+
+    # ── DelegationAssistantServer primitives ──────────────────────────
+
+    async def _send_greeting(self, conn: Any) -> None:
+        await conn.session.commentary.append(content=self._greeting_text(), delegation_id=None)
+
+    async def _send_tool_output(self, conn: Any, delegation_id: str | None, call_id: str, output: str) -> None:
+        await conn.response.item.create(item={"type": "function_call_output", "call_id": call_id, "output": output})
+
+    async def _continue_delegation(self, conn: Any, delegation_id: str | None) -> None:
+        await conn.response.create()
 
     async def _handle_session(self, websocket: WebSocket) -> None:
         """Handle a single WebSocket session: connect to Live, then bridge audio and events until one side ends."""
@@ -707,42 +631,34 @@ class OpenAILiveAssistantServer(AbstractAssistantServer):
         self._quiet_bytes_left = 0
         self._speech_tail = SpeechTailRecorder(self._fw_log)
         self._input_meter = LiveInputMeter()
+        self._reset_delegation_state()
+        self._backend_text = {}
 
         client = AsyncOpenAI(api_key=self.pipeline_config.s2s_params["api_key"])
 
         try:
             logger.info(f"Starting {self._service_name} session (model={self._model})")
             async with client.live.connect() as conn:
+                self._log_client_events(conn)
                 await self._open_session(conn)
 
                 audio_output_queue: _OutputQueue = asyncio.Queue()
                 # Set when the greeting fails (session never started), so the whole session ends visibly.
                 abort = asyncio.Event()
-                tasks = [
-                    asyncio.create_task(self._forward_user_audio(websocket, conn)),
-                    asyncio.create_task(self._process_live_events(conn, audio_output_queue)),
-                    asyncio.create_task(self._pace_audio_output(websocket, audio_output_queue)),
-                    asyncio.create_task(self._tick_loop()),
-                    asyncio.create_task(self._feed_silence_to_live(conn)),
-                    asyncio.create_task(abort.wait()),
-                ]
-                # The greeting finishes quickly, so it is kept out of the wait set below.
+                # The greeting finishes quickly, so it is kept out of the wait set.
                 greeting_task = asyncio.create_task(self._greet_when_started(conn))
                 greeting_task.add_done_callback(lambda t: abort.set() if not t.cancelled() and t.exception() else None)
-
-                done, pending = await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
-                for task in [*pending, greeting_task]:
-                    task.cancel()
-                    try:
-                        await task
-                    except asyncio.CancelledError:
-                        pass
-                    except Exception as e:
-                        logger.error(f"Session task failed: {e}")
-
-                for task in done:
-                    if task.exception():
-                        logger.error(f"Session task failed: {task.exception()}")
+                await self._run_session_tasks(
+                    [
+                        asyncio.create_task(self._forward_user_audio(websocket, conn)),
+                        asyncio.create_task(self._process_live_events(conn, audio_output_queue)),
+                        asyncio.create_task(self._pace_audio_output(websocket, audio_output_queue)),
+                        asyncio.create_task(self._tick_loop()),
+                        asyncio.create_task(self._feed_silence_to_live(conn)),
+                        asyncio.create_task(abort.wait()),
+                    ],
+                    also_cancel=[greeting_task],
+                )
 
         except Exception as e:
             logger.error(f"{self._service_name} session error: {e}", exc_info=True)
@@ -912,6 +828,8 @@ class OpenAILiveAssistantServer(AbstractAssistantServer):
         """Process events from the Live connection."""
         try:
             async for event in conn:
+                if hasattr(event, "to_dict"):
+                    self._log_provider_event("server", event.to_dict())
                 try:
                     await self._handle_live_event(event, conn, audio_output_queue)
                 except Exception as e:
@@ -929,10 +847,7 @@ class OpenAILiveAssistantServer(AbstractAssistantServer):
             case "session.started":
                 logger.info(f"{self._service_name} session started")
                 self._started.set()
-                # Marks the run as delegation-capable so the delegation_rate metric can tell "no delegations"
-                # from "framework without delegation".
-                if self._fw_log:
-                    self._fw_log.write("delegation_session", {"frame": "delegation_session"})
+                self._record_delegation_session()
 
             case "session.output_audio.delta":
                 await self._on_audio_delta(event, audio_output_queue)
@@ -957,16 +872,9 @@ class OpenAILiveAssistantServer(AbstractAssistantServer):
             case "session.delegation.created":
                 delegation = getattr(event, "delegation", None)
                 logger.debug(f"Delegation created: {delegation}")
-                self._delegation_started[getattr(delegation, "id", None)] = time.monotonic()
-                if self._fw_log:
-                    self._fw_log.write(
-                        "delegation",
-                        {
-                            "frame": "delegation",
-                            "delegation_id": getattr(delegation, "id", None),
-                            "response_id": getattr(delegation, "response_id", None),
-                        },
-                    )
+                self._record_delegation_created(
+                    getattr(delegation, "id", None), getattr(delegation, "response_id", None)
+                )
 
             case "error":
                 logger.error(f"{self._service_name} error: {event}")
@@ -1051,78 +959,35 @@ class OpenAILiveAssistantServer(AbstractAssistantServer):
                     self._fw_log.turn_end(was_interrupted=turn.interrupted)
 
     async def _on_response_event(self, event: Any, conn: Any) -> None:
-        """Handle a delegated Responses event: collect tool calls, answer them when the response completes.
+        """Map a delegated Responses event onto the shared step loop.
 
-        Tool calls start executing as soon as their ``function_call`` item is done.  When the backend
-        response completes, the outputs are sent in call order followed by a single ``response.create``
-        so the backend continues once, even with parallel tool calls.
+        A ``function_call`` item is a tool call; ``response.completed`` / ``failed`` / ``incomplete`` ends the step.
         """
         inner = event.event or {}
         delegation_id = getattr(event, "delegation_id", None)
-        inner_type = inner.get("type")
+        inner_type = inner.get("type") or ""
 
         if inner_type == "response.output_item.done":
             item = inner.get("item") or {}
             if item.get("type") == "function_call":
-                self._start_tool_call(delegation_id, item)
+                self._on_delegated_tool_call(
+                    delegation_id, item.get("call_id", ""), item.get("name", ""), item.get("arguments")
+                )
         elif inner_type == "response.output_text.done":
-            started = self._delegation_started.pop(delegation_id, None)
-            since = f", {time.monotonic() - started:.1f}s since delegation created" if started is not None else ""
-            logger.info(f"Backend answer (delegation {delegation_id}{since}): {(inner.get('text') or '')[:300]!r}")
-        elif inner_type == "response.completed":
+            self._backend_text[delegation_id] = inner.get("text") or ""
+        elif inner_type in ("response.completed", "response.failed", "response.incomplete"):
             response = inner.get("response") or {}
             usage = response.get("usage") or {}
-            logger.info(
-                f"Backend response {response.get('status')} (delegation {delegation_id}): "
+            logger.debug(
+                f"Backend usage (delegation {delegation_id}): "
                 f"input_tokens={usage.get('input_tokens')}, output_tokens={usage.get('output_tokens')}"
             )
-            await self._answer_tool_calls(delegation_id, conn)
-        elif inner_type in ("response.failed", "response.incomplete"):
-            self._drop_pending_calls(delegation_id, inner_type)
-
-    def _drop_pending_calls(self, delegation_id: str | None, reason: str) -> None:
-        """The backend response will not continue, so its started tool calls have nobody to answer to."""
-        pending = self._pending_calls.pop(delegation_id, [])
-        for _, _, _, task in pending:
-            task.cancel()
-        logger.error(f"Backend {reason} for delegation {delegation_id}; dropped {len(pending)} pending tool call(s)")
-
-    def _start_tool_call(self, delegation_id: str | None, item: dict) -> None:
-        name = item.get("name", "")
-        try:
-            arguments = json.loads(item.get("arguments") or "{}")
-        except json.JSONDecodeError:
-            arguments = {}
-        logger.info(f"Tool call: {name}({json.dumps(arguments, ensure_ascii=False)})")
-        arguments, dropped = drop_empty_optional_args(arguments, self._optional_params.get(name, set()))
-        if dropped:
-            logger.info(f"Tool call {name}: dropped empty optional argument(s) {dropped}")
-        task = asyncio.create_task(self.execute_tool(name, arguments))
-        self._pending_calls.setdefault(delegation_id, []).append((item.get("call_id", ""), name, arguments, task))
-
-    async def _answer_tool_calls(self, delegation_id: str | None, conn: Any) -> None:
-        pending = self._pending_calls.pop(delegation_id, [])
-        for call_id, name, arguments, task in pending:
-            try:
-                result = await task
-            except Exception as e:
-                # The model must still get an output for every call, or the backend waits forever.
-                logger.error(f"Tool {name} failed: {e}", exc_info=True)
-                result = {"error": f"Tool {name} failed: {e}"}
-            if self._fw_log:
-                self._fw_log.write(
-                    "tool_call",
-                    {"frame": "tool_call", "tool_name": name, "arguments": arguments, "result": result},
-                )
-            try:
-                await conn.response.item.create(
-                    item={
-                        "type": "function_call_output",
-                        "call_id": call_id,
-                        "output": json.dumps(result, ensure_ascii=False),
-                    }
-                )
-            except Exception as e:
-                logger.error(f"Failed to send output for {name} ({call_id}): {e}", exc_info=True)
-        if pending:
-            await conn.response.create()
+            error = response.get("error") or {}
+            await self._on_delegation_step_done(
+                conn,
+                delegation_id,
+                inner_type.removeprefix("response."),
+                output_text=self._backend_text.pop(delegation_id, None),
+                error=error.get("message"),
+                error_type=error.get("code") or error.get("type"),
+            )

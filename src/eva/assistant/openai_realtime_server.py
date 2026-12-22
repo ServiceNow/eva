@@ -548,6 +548,19 @@ class OpenAIRealtimeAssistantServer(AbstractAssistantServer):
                 error_data = getattr(event, "error", None)
                 logger.error(f"{self._service_name} error: {error_data}")
 
+            case (
+                "conversation.item.added"
+                | "conversation.item.done"
+                | "response.output_item.added"
+                | "response.output_item.done"
+                | "response.content_part.added"
+                | "response.content_part.done"
+                | "response.output_audio.done"
+                | "input_audio_buffer.committed"
+            ):
+                # Item lifecycle notices: their transcripts and audio arrive in the events handled above.
+                pass
+
             case _:
                 logger.debug(f"Unhandled {self._service_name} event: {event_type}")
 
@@ -568,13 +581,7 @@ class OpenAIRealtimeAssistantServer(AbstractAssistantServer):
         # If assistant was responding, flush interrupted response
         if self._assistant_state.responding and self._assistant_state.transcript_parts:
             partial_text = "".join(self._assistant_state.transcript_parts) + " [interrupted]"
-            self.audit_log.append_assistant_output(
-                partial_text,
-                timestamp_ms=self._assistant_state.first_audio_wall_ms,
-            )
-            if self._fw_log:
-                self._fw_log.s2s_transcript(partial_text)
-                self._fw_log.turn_end(was_interrupted=True)
+            self._write_interrupted_assistant_turn(partial_text, self._assistant_state.first_audio_wall_ms)
             logger.debug(f"Flushed interrupted assistant response: {partial_text[:60]}...")
             self._assistant_state = _AssistantResponseState()
 
@@ -968,15 +975,24 @@ class OpenAIRealtimeAssistantServer(AbstractAssistantServer):
             return
 
         # Log assistant output (single entry — no append_llm_call)
-        timestamp = self._assistant_state.first_audio_wall_ms or _wall_ms()
-        self.audit_log.append_assistant_output(content, timestamp_ms=timestamp)
-
-        if self._fw_log:
-            self._fw_log.llm_response(content)
-            self._fw_log.turn_end(was_interrupted=False)
+        self._write_assistant_turn(content, self._assistant_state.first_audio_wall_ms or _wall_ms())
 
         logger.debug(f"response_done: '{content[:60]}...'")
         self._reset_assistant_state()
+
+    def _write_assistant_turn(self, content: str, timestamp_ms: str | None, end_ms: int | None = None) -> None:
+        """Write a completed assistant turn to the audit and framework logs (``end_ms``: its end, default now)."""
+        self.audit_log.append_assistant_output(content, timestamp_ms=timestamp_ms)
+        if self._fw_log:
+            self._fw_log.llm_response(content, timestamp_ms=end_ms)
+            self._fw_log.turn_end(was_interrupted=False, timestamp_ms=end_ms)
+
+    def _write_interrupted_assistant_turn(self, text: str, timestamp_ms: str | None) -> None:
+        """Write an assistant turn the caller interrupted (``text`` ends with the interrupted marker)."""
+        self.audit_log.append_assistant_output(text, timestamp_ms=timestamp_ms)
+        if self._fw_log:
+            self._fw_log.s2s_transcript(text)
+            self._fw_log.turn_end(was_interrupted=True)
 
     # ── Helpers ───────────────────────────────────────────────────────
 

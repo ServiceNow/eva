@@ -1,7 +1,7 @@
 """Delegation-rate diagnostic metric.
 
 Measures how often the frontend voice model hands a user turn to the backend (delegation model), for
-frameworks with explicit delegation (currently ``openai_live``). The unit is the user turn: assistant turns
+frameworks with explicit delegation (``DelegationAssistantServer`` subclasses: ``openai_live``, ``muse_realtime_voice``). The unit is the user turn: assistant turns
 include the greeting, backchannels and acknowledgements, which would dilute the rate.
 
 Reads ``framework_logs.jsonl`` directly. A ``delegation_session`` record marks a run as delegation-capable;
