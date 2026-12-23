@@ -3,6 +3,7 @@ import { createPortal } from 'react-dom';
 import { ChevronDown, ArrowUp, ArrowDown } from 'lucide-react';
 import { invertedMetrics, getValue, groupedSystems, hasCleanData, domainLabels } from '../../data/leaderboardData';
 import type { SystemStats, DomainOrPooled } from '../../data/leaderboardData';
+import { ThirdPartyBadge } from './ThirdPartyBadge';
 
 const DOMAIN_TABS: DomainOrPooled[] = ['pooled', 'airline', 'itsm', 'medical_hr'];
 import { getScaledHeatmapColor, useThemeColors, useThemeMode } from '../../styles/theme';
@@ -120,6 +121,11 @@ function SystemName({ system, componentColors }: { system: SystemStats; componen
     const color = componentColors.get(system.llm) || '#F1F5F9';
     return <span style={{ color }}>{system.llm}{elevenAgentsSuffix}</span>;
   }
+  // Fully managed cascade harness (no separate STT/TTS components).
+  if (system.stt === '-' && system.tts === '-') {
+    const color = componentColors.get(system.llm) || '#F1F5F9';
+    return <span style={{ color }}>{system.llm}{elevenAgentsSuffix}</span>;
+  }
   return (
     <span className="text-sm leading-relaxed inline-flex flex-wrap items-baseline">
       <span className="whitespace-nowrap" style={{ color: componentColors.get(system.stt) }}>{system.stt}</span>
@@ -158,6 +164,10 @@ interface MetricHeatmapProps {
   aggregateColor?: string;
   systems: SystemStats[];
   initialDomain?: DomainOrPooled;
+  domain?: DomainOrPooled;
+  onDomainChange?: (domain: DomainOrPooled) => void;
+  /** Let long system names wrap onto more lines instead of running into the score columns. */
+  wrapNames?: boolean;
 }
 
 interface CellData {
@@ -174,7 +184,7 @@ function cellTitle(label: string, c: CellData): string {
   return `${label}: ${c.point.toFixed(3)}`;
 }
 
-export function MetricHeatmap({ title, description, metricKeys, metricLabels, baseColor, aggregateColumns, aggregateColor = '#F59E0B', systems: systemsProp, initialDomain = 'pooled' }: MetricHeatmapProps) {
+export function MetricHeatmap({ title, description, metricKeys, metricLabels, baseColor, aggregateColumns, aggregateColor = '#F59E0B', systems: systemsProp, initialDomain = 'pooled', domain: controlledDomain, onDomainChange, wrapNames = false }: MetricHeatmapProps) {
   // Systems with no clean-condition data (empty `clean`) have nothing to show
   // in this table — omit their rows rather than rendering a row of dashes.
   const systems = systemsProp.filter(hasCleanData);
@@ -184,7 +194,9 @@ export function MetricHeatmap({ title, description, metricKeys, metricLabels, ba
   const isDark = themeMode !== 'light';
   const componentColors = useMemo(() => getComponentColorMap(systems, isDark), [systems, isDark]);
 
-  const [domain, setDomain] = useState<DomainOrPooled>(initialDomain);
+  const [localDomain, setLocalDomain] = useState<DomainOrPooled>(initialDomain);
+  const domain = controlledDomain ?? localDomain;
+  const setDomain = onDomainChange ?? setLocalDomain;
   const [sortKey, setSortKey] = useState<string | null>(null);
   const [sortDir, setSortDir] = useState<SortDir>('desc');
   const [systemMenuOpen, setSystemMenuOpen] = useState(false);
@@ -308,7 +320,7 @@ export function MetricHeatmap({ title, description, metricKeys, metricLabels, ba
   const dataColWidth = `${(100 - systemPct) / totalDataCols}%`;
   const systemColWidth = `${systemPct}%`;
 
-  const headerClass = "text-center py-3 px-1 font-bold text-xs leading-snug cursor-pointer select-none hover:bg-bg-hover/50 transition-colors";
+  const headerClass = "text-center py-3 px-1 font-bold text-xs leading-snug cursor-pointer select-none hover:bg-bg-hover/50 transition-colors break-words [hyphens:auto]";
 
   // Determine which columns to show based on mobile tab
   const showAggCols = mobileTab === 'scores' ? aggCols : [];
@@ -437,8 +449,9 @@ export function MetricHeatmap({ title, description, metricKeys, metricLabels, ba
                     </tr>
                   )}
                   <tr className="border-b border-border-default/30">
-                    <td className="py-2.5 px-3 sticky left-0 bg-bg-secondary z-10 whitespace-nowrap">
+                    <td className={`py-2.5 px-3 sticky left-0 bg-bg-secondary z-10 ${wrapNames ? 'whitespace-normal' : 'whitespace-nowrap'}`}>
                       <SystemName system={s} componentColors={componentColors} />
+                      {s.third_party && <ThirdPartyBadge />}
                     </td>
                     {aggCols.map((col, i) => {
                       const v = getValue(s, col.metric, domain);
@@ -557,6 +570,7 @@ export function MetricHeatmap({ title, description, metricKeys, metricLabels, ba
                   <tr className="border-b border-border-default/30">
                     <td className="py-2 px-2 sticky left-0 bg-bg-secondary z-10 text-xs">
                       <SystemName system={s} componentColors={componentColors} />
+                      {s.third_party && <ThirdPartyBadge />}
                     </td>
                     {showAggCols.map((col) => {
                       const v = getValue(s, col.metric, domain);

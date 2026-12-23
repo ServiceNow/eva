@@ -247,3 +247,9 @@ def test_leading_zeros_are_kept(a: str, b: str):
 def test_words_that_carry_meaning_are_kept(text: str, word: str):
     # Only hesitation sounds are removed as fillers.
     assert word in _ja(text)
+
+
+def test_spelled_out_letters_are_not_taken_for_a_name():
+    # "m a c" is a spelled code, not the name Mac: it must still equal the katakana letter names
+    assert normalize_text("コードは M A C 4", "ja") == normalize_text("コードは エム エー シー 4", "ja")
+    assert normalize_text("Wi-Fi", "ja") == normalize_text("ワイファイ", "ja")

@@ -7,9 +7,9 @@
   },
   "ConcisenessJudgeMetric": {
     "name": "conciseness",
-    "prompt_hash": "57caf9a18a3c",
-    "source_hash": "9f183871e45a",
-    "version": "v0.1"
+    "prompt_hash": "d5f0a562408e",
+    "source_hash": "89f5acbc86da",
+    "version": "v0.3"
   },
   "ConversationCorrectlyFinishedMetric": {
     "name": "conversation_correctly_finished",
@@ -19,9 +19,9 @@
   },
   "ConversationProgressionJudgeMetric": {
     "name": "conversation_progression",
-    "prompt_hash": "174cdf93b398",
-    "source_hash": "84e43143d00d",
-    "version": "v0.2"
+    "prompt_hash": "586674d9ad07",
+    "source_hash": "fb656a937c9c",
+    "version": "v0.4"
   },
   "ConversationValidEndMetric": {
     "name": "conversation_valid_end",
@@ -29,11 +29,17 @@
     "source_hash": "afa2afc284d9",
     "version": "v0.1"
   },
+  "DelegationRateMetric": {
+    "name": "delegation_rate",
+    "prompt_hash": null,
+    "source_hash": "c88e97f10fd2",
+    "version": "v0.1"
+  },
   "FaithfulnessJudgeMetric": {
     "name": "faithfulness",
-    "prompt_hash": "78028821ce37",
-    "source_hash": "ee9b8ea530a4",
-    "version": "v0.3"
+    "prompt_hash": "fd88fb675b84",
+    "source_hash": "76175f1b5505",
+    "version": "v0.4"
   },
   "ResponseSpeedMetric": {
     "name": "response_speed",
@@ -44,26 +50,26 @@
   "STTWERMetric": {
     "name": "stt_wer",
     "prompt_hash": null,
-    "source_hash": "61e3a35067e5",
+    "source_hash": "2e981c3ea4eb",
     "version": "v0.2"
   },
   "SpeakabilityJudgeMetric": {
     "name": "speakability",
-    "prompt_hash": "1e4f78cb051e",
-    "source_hash": "c8a781f5795b",
-    "version": "v0.2"
+    "prompt_hash": "d58209677aea",
+    "source_hash": "90ebbc2965e9",
+    "version": "v0.4"
   },
   "SpeechFidelityMetric": {
     "name": "agent_speech_fidelity",
-    "prompt_hash": "c614dd12d4fe",
-    "source_hash": "5e61505dc729",
-    "version": "v0.4"
+    "prompt_hash": "0ad14ef1e4a7",
+    "source_hash": "cac75cb26411",
+    "version": "v0.5"
   },
   "TTSFidelityMetric": {
     "name": "tts_fidelity",
-    "prompt_hash": "c3a02ab03f06",
-    "source_hash": "10b97af355f7",
-    "version": "v0.3"
+    "prompt_hash": "334261014777",
+    "source_hash": "3c35a259ca81",
+    "version": "v0.4"
   },
   "TaskCompletion": {
     "name": "task_completion",
@@ -79,26 +85,26 @@
   },
   "TranscriptionAccuracyKeyEntitiesMetric": {
     "name": "transcription_accuracy_key_entities",
-    "prompt_hash": "8492d1f0d168",
-    "source_hash": "018436ab79ac",
-    "version": "v0.4"
+    "prompt_hash": "ced28ef26cbd",
+    "source_hash": "1c8ba53d9c9e",
+    "version": "v0.5"
   },
   "TurnTakingMetric": {
     "name": "turn_taking",
     "prompt_hash": null,
-    "source_hash": "5f654debef13",
-    "version": "v0.2"
+    "source_hash": "bbef6a602707",
+    "version": "v0.4"
   },
   "UserBehavioralFidelityMetric": {
     "name": "user_behavioral_fidelity",
-    "prompt_hash": "21527fa8d79b",
-    "source_hash": "7f5dcec51568",
-    "version": "v0.1"
+    "prompt_hash": "dfb9e4c46db9",
+    "source_hash": "6ff245924058",
+    "version": "v0.2"
   },
   "UserSpeechFidelityMetric": {
     "name": "user_speech_fidelity",
-    "prompt_hash": "849e13c42e3b",
-    "source_hash": "5463b901a11b",
-    "version": "v0.2"
+    "prompt_hash": "aad0fd8e228d",
+    "source_hash": "f5dc08203046",
+    "version": "v0.3"
   }
 }

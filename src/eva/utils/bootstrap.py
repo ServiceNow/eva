@@ -82,3 +82,72 @@ def mean_ci_fields(
         "mean_ci_upper": round(upper, decimals),
         "mean_ci_n_scenarios": len(scenario_values),
     }
+
+
+def _stratum_weights(strata: np.ndarray) -> np.ndarray:
+    """Per-observation weights giving every stratum equal total weight.
+
+    The weighted sum of values equals the mean over strata of each stratum's mean,
+    matching how the analysis app averages run means across domains.
+    """
+    _, inverse, counts = np.unique(strata, return_inverse=True, return_counts=True)
+    return 1.0 / (len(counts) * counts[inverse])
+
+
+def paired_bootstrap_ci(
+    deltas: np.ndarray,
+    strata: np.ndarray | None = None,
+    n_boot: int = N_BOOT,
+    *,
+    seed: int,
+    alpha: float = ALPHA,
+) -> tuple[float | None, float | None]:
+    """Percentile bootstrap CI on the mean of paired per-scenario differences.
+
+    With ``strata`` (e.g. domain per scenario), scenarios are resampled within
+    each stratum and the statistic is the mean over strata of each stratum's mean
+    delta. Without strata this is a plain bootstrap of the mean delta.
+    """
+    deltas = np.asarray(deltas, dtype=float)
+    if len(deltas) == 0:
+        return None, None
+    if strata is None:
+        return bootstrap_ci(deltas, n_boot=n_boot, seed=seed, alpha=alpha)
+    strata = np.asarray(strata)
+    rng = np.random.default_rng(seed)
+    groups = [deltas[strata == s] for s in np.unique(strata)]
+    boot = np.zeros(n_boot)
+    for g in groups:
+        idx = rng.integers(0, len(g), size=(n_boot, len(g)))
+        boot += g[idx].mean(axis=1)
+    boot /= len(groups)
+    lower = float(np.percentile(boot, 100 * alpha / 2))
+    upper = float(np.percentile(boot, 100 * (1 - alpha / 2)))
+    return lower, upper
+
+
+def paired_permutation_pvalue(
+    deltas: np.ndarray,
+    strata: np.ndarray | None = None,
+    n_perm: int = 10000,
+    *,
+    seed: int,
+) -> float | None:
+    """Two-sided paired sign-flip permutation p-value for a mean delta of zero.
+
+    Each permutation flips every scenario's delta sign with p=0.5. With ``strata``
+    the statistic is the equal-weighted mean over strata (see ``paired_bootstrap_ci``).
+    """
+    deltas = np.asarray(deltas, dtype=float)
+    if len(deltas) == 0:
+        return None
+    if np.all(deltas == 0.0):
+        return 1.0
+    weights = np.full(len(deltas), 1.0 / len(deltas)) if strata is None else _stratum_weights(np.asarray(strata))
+    weighted = deltas * weights
+    observed = abs(weighted.sum())
+    rng = np.random.default_rng(seed)
+    signs = rng.choice([-1.0, 1.0], size=(n_perm, len(deltas)))
+    permuted = np.abs(signs @ weighted)
+    # Tolerance guards against float noise making ties count as smaller.
+    return float(np.mean(permuted >= observed - 1e-12))

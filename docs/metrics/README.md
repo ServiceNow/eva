@@ -35,7 +35,7 @@ Measures whether the agent accomplished the user's goal correctly:
 | Metric | Type | Capabilities | Description |
 |--------|------|-------------|-------------|
 | [`task_completion`](task_completion.md) | Deterministic | Speech Recognition, Language Model | Binary pass/fail via scenario DB state hash comparison (0-1) |
-| [`faithfulness`](faithfulness.md) | Judge (Claude Opus) | Speech Recognition (audio-native only), Language Model | Faithfulness to information, policies, and instructions (1-3) |
+| [`faithfulness`](faithfulness.md) | Judge (GPT-5.2) | Speech Recognition (audio-native only), Language Model | Faithfulness to information, policies, and instructions (1-3) |
 | [`agent_speech_fidelity`](agent_speech_fidelity.md) | Audio Judge (Gemini) | Speech Synthesis | Whether key entities in the assistant's speech audio matches intended text (0-1) |
 
 ### Experience (3 metrics)
@@ -48,7 +48,7 @@ Measures the quality of the user's conversational experience:
 | [`conciseness`](conciseness.md) | Judge | Language Model | Whether responses are appropriately concise for voice (1-3) |
 | [`conversation_progression`](conversation_progression.md) | Judge | Language Model | Whether assistant moves conversation forward without repetition (1-3) |
 
-### Diagnostic (9 metrics)
+### Diagnostic (10 metrics)
 
 Metrics that help isolate root causes of failures. These provide signals for understanding what went wrong, but are not directly used in final evaluation scores.
 
@@ -59,6 +59,7 @@ Metrics that help isolate root causes of failures. These provide signals for und
 | [`response_speed`](response_speed.md) | Deterministic | VAD, Pipeline | Latency between user utterance end and assistant response start (seconds) |
 | [`time_to_completion`](time_to_completion.md) | Deterministic | Pipeline | Wall-clock time to complete the task, successful runs only (seconds, lower is better) |
 | [`turns_to_completion`](turns_to_completion.md) | Deterministic | Language Model | Number of turns to complete the task, successful runs only (count, lower is better) |
+| [`delegation_rate`](delegation_rate.md) | Deterministic | Language Model | Fraction of user turns delegated to the backend model, delegation frameworks only (`openai_live`) (0-1) |
 | [`speakability`](speakability.md) | Judge | Language Model | Whether text is voice-friendly and appropriate for TTS (0-1) |
 | [`stt_wer`](stt_wer.md) | Deterministic | Speech Recognition | Speech-to-Text Word Error Rate using jiwer (0.0+) |
 | [`tool_call_validity`](tool_call_validity.md) | Deterministic | Language Model | Fraction of tool calls with correctly formatted parameters (0.0-1.0) |
@@ -83,7 +84,7 @@ Each metric implements `BaseMetric.compute(context: MetricContext) -> MetricScor
 **LLM-as-Judge:**
 - Integer/boolean ratings (not decimals) to avoid precision issues
 - Structured prompts in `configs/prompts/judge.yaml`
-- GPT-5.2 for text judges, Gemini 3 Flash for audio judges, Claude Opus for faithfulness
+- GPT-5.2 for text judges, Gemini 3.8 Flash for audio judges
 
 **Audio Evaluation:**
 - Audio encoded as base64 WAV, sent to Gemini via LiteLLM

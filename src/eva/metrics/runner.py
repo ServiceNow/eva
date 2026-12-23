@@ -21,7 +21,7 @@ from eva.metrics.processor import MetricsContextProcessor
 from eva.metrics.registry import MetricRegistry, get_global_registry
 from eva.metrics.utils import direction_for_sub_metric
 from eva.metrics.versioning import _CURRENT_METRIC_VERSION
-from eva.models.config import PipelineType, get_pipeline_type
+from eva.models.config import PERSONA_GENDER, PipelineType, get_pipeline_type
 from eva.models.record import EvaluationRecord
 from eva.models.results import ConversationResult, MetricScore, PassAtKResult, RecordMetrics
 from eva.utils.bootstrap import mean_ci_fields, named_ci_fields, run_seed
@@ -77,6 +77,9 @@ class MetricsRunner:
     the runner computes standard metrics per attempt and then aggregates pass@k/pass^k
     across attempts for each metric.
     """
+
+    # Set by _load_agent_config: the run used GPT-Live (openai_live), which has its own prompts.
+    _uses_live_prompts: bool = False
 
     def __init__(
         self,
@@ -154,6 +157,8 @@ class MetricsRunner:
         # Determine pipeline type from config
         model_data = config_data.get("model", {})
         self._pipeline_type = get_pipeline_type(model_data) if model_data else PipelineType.CASCADE
+        # assistant_gender is ignored for S2S at run time (the provider picks the voice), so it is ignored here too.
+        self._assistant_gender = model_data.get("assistant_gender") if self._pipeline_type != PipelineType.S2S else None
 
         agent_config_path = config_data.get("agent_config_path")
 
@@ -182,10 +187,28 @@ class MetricsRunner:
         if "role" not in agent_config:
             raise ValueError(f"Agent config missing 'role' field: {agent_config_path}")
 
-        instructions = agent_config["instructions"]
-        addendum = get_language_addendum(self._run_language)
-        if addendum:
-            instructions = f"{instructions}\n\n{addendum}"
+        # GPT-Live does not use agent.instructions: it runs on its own frontend/backend prompts from
+        # configs/agents/gpt-live/, so judges are given those (with the same language addendum) instead.
+        self._uses_live_prompts = config_data.get("framework") == "openai_live"
+        if self._uses_live_prompts:
+            from eva.assistant.openai_live_server import build_live_instructions, format_live_instructions_for_judge
+
+            frontend, backend = build_live_instructions(
+                agent_config_path, self._run_language, model_data.get("backchanneling") or "auto"
+            )
+            instructions = format_live_instructions_for_judge(frontend, backend)
+        else:
+            instructions = agent_config["instructions"]
+            addendum = get_language_addendum(self._run_language)
+            if addendum:
+                instructions = f"{instructions}\n\n{addendum}"
+        # Muse Realtime Voice runs a voice model and a backend on the agent instructions (the backend's after a preamble);
+        # judges see the instructions once, with the preamble named.
+        self._uses_muse_prompts = config_data.get("framework") == "muse_realtime_voice"
+        if self._uses_muse_prompts:
+            from eva.assistant.muse_realtime_voice_server import format_muse_instructions_for_judge
+
+            instructions = format_muse_instructions_for_judge(instructions)
 
         return {
             "id": agent_config.get("id"),
@@ -554,8 +577,13 @@ class MetricsRunner:
         agent_tools = self._agent_config["tools"]
         agent_role = self._agent_config["role"]
 
-        if record.agent_override and record.agent_override.instructions:
+        # GPT-Live never sees agent.instructions, so an instructions override does not reach it either.
+        if record.agent_override and record.agent_override.instructions and not self._uses_live_prompts:
             agent_instructions = record.agent_override.instructions
+            if self._uses_muse_prompts:
+                from eva.assistant.muse_realtime_voice_server import format_muse_instructions_for_judge
+
+                agent_instructions = format_muse_instructions_for_judge(agent_instructions)
 
         language = self._run_language
         resolved_user_goal = resolve_user_goal(
@@ -621,6 +649,8 @@ class MetricsRunner:
             agent_id=self._agent_config["id"],
             current_date_time=record.current_date_time,
             language=self._run_language,
+            assistant_gender=getattr(self, "_assistant_gender", None),
+            user_gender=PERSONA_GENDER.get(resolved_user_config.get("user_persona_id")),
             # Basic stats from result
             num_turns=result.num_turns,
             tools_called=result.tools_called,

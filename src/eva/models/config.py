@@ -125,7 +125,7 @@ class ModelConfig(BaseModel):
     }
 
     # STT models that perform their own (server-side) semantic endpointing. They drive turn
-    # boundaries themselves, so they must run with the 'external' turn strategies and no local VAD.
+    # boundaries themselves, so they must run with the 'external' turn-stop strategy and no local VAD.
     _SELF_ENDPOINTING_STT: ClassVar[set[str]] = {"cartesia"}
 
     # ── Mode selectors (exactly one group must be set for a real run) ──
@@ -152,7 +152,9 @@ class ModelConfig(BaseModel):
         description=(
             "Audio-LLM parameters (JSON): base_url (required), api_key, model, temperature, "
             "max_tokens, full_audio_context (send every user turn as audio instead of only the "
-            "current turn; removes reliance on transcriptions but grows context quickly)"
+            "current turn; removes reliance on transcriptions but grows context quickly), "
+            "pre_speech_buffer_secs (seconds of audio kept from before the VAD fires and prepended "
+            "to each user turn; default 1.5)"
         ),
     )
 
@@ -212,12 +214,26 @@ class ModelConfig(BaseModel):
 
     llm_streaming: bool = Field(
         True,
-        description="Stream Chat Completions output to TTS sentence-by-sentence.",
+        description="Stream LLM output (Chat Completions or Responses API) to TTS sentence-by-sentence.",
     )
     parallel_tool_calls: bool | None = Field(
         None,
         description="Forward parallel_tool_calls when tools are present; None leaves provider defaults.",
     )
+    backchanneling: Literal["off", "auto"] = Field(
+        "auto",
+        description=(
+            "Backchannel policy in the GPT-Live (openai_live) frontend prompt: 'off' tells the model not "
+            "to backchannel, 'auto' allows moderate backchannels. Note that backchannel control cannot be guaranteed. "
+            "Ignored by other pipelines."
+        ),
+    )
+
+    @field_validator("backchanneling", mode="before")
+    @classmethod
+    def _normalize_backchanneling(cls, value: str) -> str:
+        return value.strip().lower() if isinstance(value, str) else value
+
     assistant_gender: Literal["M", "F"] | None = Field(
         None,
         description=(
@@ -259,9 +275,9 @@ class ModelConfig(BaseModel):
                         "s2s": get_model_alias_from_params(self.s2s_params) or self.s2s,
                         **_fetch_elevenlabs_agent_models(self.s2s_params),
                     }
-                if self.s2s == "cartesia":
+                if self.s2s in ("cartesia", "krisp"):
                     # The model is the agent's LLM; name the framework too
-                    return {"s2s": f"cartesia-{get_model_alias_from_params(self.s2s_params)}"}
+                    return {"s2s": f"{self.s2s}-{get_model_alias_from_params(self.s2s_params)}"}
                 return {"s2s": get_model_alias_from_params(self.s2s_params)}
             case PipelineType.CASCADE:
                 return {
@@ -290,11 +306,16 @@ class ModelConfig(BaseModel):
         """Auto-configure turn-taking for self-endpointing STT models (e.g. Cartesia ink-2).
 
         These models drive turn boundaries themselves (the service pushes its own speech
-        start/stop and transcription frames), so they require the 'external' turn strategies
-        with local VAD disabled. Forcing it here lets a bare ``EVA_MODEL__STT=cartesia``
-        "just work", and the forced values are reflected in the persisted config.json / run_id.
-        A conflicting user-provided value is overridden with a WARNING; an untouched default is
-        logged at INFO. Idempotent: a value already at the target is left untouched (clean reload).
+        start/stop and transcription frames), so they require the 'external' turn-stop strategy
+        with local VAD disabled, and the 'external' turn-start strategy (the STT's own turn.start
+        opens the user turn). Forcing it here lets a bare ``EVA_MODEL__STT=cartesia`` "just work",
+        and the forced values are reflected in the persisted config.json / run_id. A conflicting
+        user-provided value is overridden with a WARNING; an untouched default is logged at INFO.
+        Idempotent: a value already at the target is left untouched (clean reload).
+
+        A phantom turn.start with no words (trailing audio of the previous utterance) can cancel an
+        in-flight LLM query. BenchmarkAgentProcessor re-runs that query when the turn then closes
+        empty, and EmptyProposalStopStrategy closes the empty turn immediately.
 
         Only applies to the CASCADE pipeline: in AUDIO_LLM / S2S the ``stt`` field does not
         instantiate an in-pipeline STT service, so there is nothing to emit the external turn
@@ -348,6 +369,15 @@ class PipelineType(StrEnum):
     S2S = "s2s"
 
 
+# user_persona_id -> speaking gender ('F' | 'M'); user simulators pick their voice by it.
+PERSONA_GENDER = {1: "F", 2: "M"}
+
+
+def gender_word(gender: str | None) -> str:
+    """Return a speaking gender ('M' | 'F' | None) as prompts state it: "male", "female" or "none"."""
+    return {"M": "male", "F": "female"}.get(gender or "", "none")
+
+
 def get_pipeline_type(model_data: dict) -> PipelineType:
     """Return the pipeline type for the given model config.
 
@@ -357,7 +387,7 @@ def get_pipeline_type(model_data: dict) -> PipelineType:
     """
     if s2s_value := model_data.get("s2s"):
         # These frameworks use s2s_params but report the text they speak, as cascade pipelines do
-        if s2s_value in ("elevenlabs", "cartesia"):
+        if s2s_value in ("elevenlabs", "cartesia", "krisp"):
             return PipelineType.CASCADE
         # Ultravox uses s2s_params for plumbing but is an audio-LLM (audio in, text out, separate TTS)
         if s2s_value == "ultravox":
@@ -435,7 +465,8 @@ class PerturbationConfig(BaseModel):
     - connection_degradation: stacks codec artifacts, packet loss, and volume fluctuation on top
 
     Agent ID env vars follow the pattern EVA_{TYPE}_USER_F / EVA_{TYPE}_USER_M.
-    Default (no accent/behavior): EVA_EN_USER_F and EVA_EN_USER_M (language defaults to English).
+    Accent variants and non-English languages are only supported by the ElevenLabs user simulator, which
+    selects agent IDs; its default (no accent/behavior) uses EVA_EN_USER_F and EVA_EN_USER_M.
     """
 
     model_config = ConfigDict(extra="forbid")
@@ -491,6 +522,9 @@ class OpenAIRealtimeSimulatorConfig(BaseModel):
     male_voice: str = Field("cedar", description="Voice used for male caller personas.")
 
 
+DEFAULT_CASCADE_SIMULATOR_MODEL = "gpt-6.1-sol"
+
+
 class CascadeSimulatorConfig(BaseModel):
     """Caller built from independently chosen streaming STT, LLM, and TTS models."""
 
@@ -498,13 +532,14 @@ class CascadeSimulatorConfig(BaseModel):
     stt: Literal["elevenlabs"] = Field("elevenlabs", description="Streaming STT provider for the assistant's audio.")
     stt_model: str = Field("scribe_v2_realtime", description="Streaming STT model.")
     model: str = Field(
+        DEFAULT_CASCADE_SIMULATOR_MODEL,
         description=(
             "Caller LLM deployment, resolved via EVA_MODEL_LIST like the assistant's. Configure a separate "
             "deployment if the caller's params need to differ from the assistant under test or the judges."
         ),
     )
     tts: Literal["cartesia"] = Field("cartesia", description="TTS provider for the caller's speech.")
-    tts_model: str = Field("sonic-3.5", description="TTS model.")
+    tts_model: str = Field("sonic-3.6", description="TTS model.")
     female_voice: str = Field("f786b574-daa5-4673-aa0c-cbe3e8534c02", description="TTS voice for female personas.")
     male_voice: str = Field("a0e99841-438c-4a64-b679-ae501e7d6091", description="TTS voice for male personas.")
 
@@ -579,7 +614,17 @@ class RunConfig(BaseSettings):
 
     # Framework selection
     framework: Literal[
-        "pipecat", "openai_realtime", "gemini_live", "elevenlabs", "grok_voice", "smallest_hydra", "cartesia"
+        "pipecat",
+        "openai_realtime",
+        "gemini_live",
+        "elevenlabs",
+        "grok_voice",
+        "smallest_hydra",
+        "cartesia",
+        "phonic",
+        "krisp",
+        "openai_live",
+        "muse_realtime_voice",
     ] = Field(
         "pipecat",
         description=(
@@ -591,6 +636,10 @@ class RunConfig(BaseSettings):
             "'grok_voice': xAI Grok voice realtime API."
             "'smallest_hydra': Smallest Hydra speech-to-speech API."
             "'cartesia': Cartesia Managed Agents over a WebSocket connection."
+            "'phonic': Phonic speech-to-speech API via the phonic SDK."
+            "'krisp': Krisp Managed Voice Agent over its media stream."
+            "'openai_live': OpenAI GPT-Live API (gpt-live-1) with Responses delegation."
+            "'muse_realtime_voice': Muse Realtime Voice (Meta voice API) with a server-side Responses backend."
         ),
     )
 
@@ -694,7 +743,7 @@ class RunConfig(BaseSettings):
     )
 
     user_simulator: UserSimulatorConfig = Field(
-        default_factory=ElevenLabsSimulatorConfig,
+        default_factory=CascadeSimulatorConfig,
         description="Configuration for the provider that simulates the caller.",
     )
     # User simulator language — picks per-language ElevenLabs agent IDs
@@ -746,7 +795,7 @@ class RunConfig(BaseSettings):
             "reprompt the caller ('sorry, I didn't catch that'), instead of waiting for the old "
             "hard inactivity timeout. Cancelled the moment the user starts speaking, so it only "
             "fires when turn detection drops a user turn. Applies to the Pipecat cascade and "
-            "audio-LLM pipelines. When unset, falls back to the old behavior of ending the "
+            "audio-LLM pipelines, and to Cartesia and Phonic agents (provisioned with the same value). When unset, falls back to the old behavior of ending the "
             "conversation after the provider's inactivity timeout elapses."
         ),
     )
@@ -859,7 +908,8 @@ class RunConfig(BaseSettings):
         # ── Set default run_id ──
         # self.model.pipeline_parts is only available if self.model is valid, which the above asserts.
         if "run_id" not in self.model_fields_set:
-            suffix = "_".join(v for v in self.model.pipeline_parts.values() if v)
+            # Model names can contain "/" (e.g. "org/model"), which would create a nested directory.
+            suffix = "_".join(v for v in self.model.pipeline_parts.values() if v).replace("/", "_")
             lang = self.language.value
             domain = self.domain.replace("_", "-")
             self.run_id = f"{datetime.now(UTC):%Y-%m-%d_%H-%M-%S.%f}_{domain}_{lang}_{suffix}"

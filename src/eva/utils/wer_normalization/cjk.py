@@ -146,7 +146,8 @@ class _LoanwordMapper:
     and "AdobeCreativeCloud" match "wifi", "macos" and "adobe creative cloud".
     """
 
-    def __init__(self, language: str, native_chars: str, native_after: str):
+    def __init__(self, language: str, native_chars: str, native_after: str, skip_caps: bool = False):
+        self._skip_caps = skip_caps
         loanwords = load_loanwords(CONFIGS_DIR / f"{language}_loanwords.json")
         standard: dict[str, str] = {}  # compact Latin name -> first native spelling listed
         for latin, spellings in loanwords.items():
@@ -162,14 +163,23 @@ class _LoanwordMapper:
         latin = "|".join(r"[-\s]?".join(map(re.escape, n)) for n in sorted(standard, key=len, reverse=True))
         self._latin_re = re.compile(rf"(?<![A-Za-z0-9])(?:{latin})(?![A-Za-z0-9])", re.IGNORECASE)
 
+    def _latin_replacement(self, m: re.Match) -> str:
+        pieces = re.split(r"[-\s]", m.group())
+        # Spelled-out letters ("m a c", "d-e-l-l") are codes, handled by the code-run mapping. So are
+        # all-caps runs ("MAC", what ``normalize_text`` makes of "M A C") where ``skip_caps`` is set:
+        # Japanese lists no acronyms, while Korean lists VPN, ID, IT.
+        if (self._skip_caps and m.group().isupper()) or (len(pieces) > 1 and all(len(p) == 1 for p in pieces)):
+            return m.group()
+        return self._standard[_compact_name(m.group())]
+
     def __call__(self, s: str) -> str:
-        s = self._latin_re.sub(lambda m: self._standard[_compact_name(m.group())], s)
+        s = self._latin_re.sub(self._latin_replacement, s)
         return self._native_re.sub(lambda m: self._native[m.group()], s)
 
 
 # Product, system, place and insurer names in the scenarios, mapped to one
 # standard katakana spelling (Confluence, コンフルエンス -> コンフルエンス).
-_JA_LOANWORDS = _LoanwordMapper("ja", _KATA, rf"[^{_KATA}]|$")
+_JA_LOANWORDS = _LoanwordMapper("ja", _KATA, rf"[^{_KATA}]|$", skip_caps=True)
 
 
 # Katakana names of Latin letters, used when spelling codes.

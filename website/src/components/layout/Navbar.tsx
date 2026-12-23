@@ -1,17 +1,38 @@
 import { useState } from 'react';
-import { Sun, Moon, Menu, X } from 'lucide-react';
+import { Sun, Moon, Menu, X, ChevronDown } from 'lucide-react';
 import type { TabId } from '../../App';
 import type { ThemeMode } from '../../styles/theme';
 
-const tabs: { id: TabId; label: string }[] = [
+interface NavTab {
+  id: TabId;
+  label: string;
+  children?: { id: TabId; label: string }[];
+}
+
+const tabs: NavTab[] = [
   { id: 'intro', label: 'Intro' },
   { id: 'architecture', label: 'Architecture' },
   { id: 'metrics', label: 'Methodology' },
-  { id: 'results', label: 'Results' },
+  {
+    id: 'results',
+    label: 'Results',
+    children: [
+      { id: 'results', label: 'Multilingual' },
+      { id: 'results-english', label: 'English' },
+      { id: 'results-archived', label: 'Archived' },
+    ],
+  },
   { id: 'demo', label: 'Demo' },
   { id: 'limitations', label: 'Limitations & Future' },
   { id: 'acknowledgements', label: 'Contributors' },
 ];
+
+const activeClass = 'text-purple-light bg-purple/15 border border-purple/30';
+const inactiveClass = 'text-text-primary/80 hover:text-text-primary hover:bg-bg-hover border border-transparent';
+
+function isTabActive(tab: NavTab, activeTab: TabId): boolean {
+  return tab.id === activeTab || (tab.children?.some(c => c.id === activeTab) ?? false);
+}
 
 interface NavbarProps {
   activeTab: TabId;
@@ -22,10 +43,12 @@ interface NavbarProps {
 
 export function Navbar({ activeTab, onTabChange, theme, onToggleTheme }: NavbarProps) {
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
+  const [openDropdown, setOpenDropdown] = useState<TabId | null>(null);
 
   const handleTabChange = (tab: TabId) => {
     onTabChange(tab);
     setMobileMenuOpen(false);
+    setOpenDropdown(null);
   };
 
   return (
@@ -45,18 +68,44 @@ export function Navbar({ activeTab, onTabChange, theme, onToggleTheme }: NavbarP
           {/* Desktop navigation */}
           <div className="hidden md:flex items-center gap-4">
             {tabs.map(t => (
-              <a
+              <div
                 key={t.id}
-                href={`#${t.id}`}
-                onClick={(e) => { e.preventDefault(); onTabChange(t.id); }}
-                className={`px-4 py-2 rounded-lg text-base font-semibold transition-colors no-underline ${
-                  activeTab === t.id
-                    ? 'text-purple-light bg-purple/15 border border-purple/30'
-                    : 'text-text-primary/80 hover:text-text-primary hover:bg-bg-hover border border-transparent'
-                }`}
+                className="relative"
+                onMouseEnter={() => t.children && setOpenDropdown(t.id)}
+                onMouseLeave={() => setOpenDropdown(null)}
               >
-                {t.label}
-              </a>
+                <a
+                  href={`#${t.children?.[0].id ?? t.id}`}
+                  onClick={(e) => { e.preventDefault(); handleTabChange(t.children?.[0].id ?? t.id); }}
+                  aria-haspopup={t.children ? 'menu' : undefined}
+                  aria-expanded={t.children ? openDropdown === t.id : undefined}
+                  className={`flex items-center gap-1 px-4 py-2 rounded-lg text-base font-semibold transition-colors no-underline ${
+                    isTabActive(t, activeTab) ? activeClass : inactiveClass
+                  }`}
+                >
+                  {t.label}
+                  {t.children && <ChevronDown className="w-4 h-4" />}
+                </a>
+                {t.children && openDropdown === t.id && (
+                  <div className="absolute left-0 top-full pt-2 min-w-full" role="menu">
+                    <div className="rounded-lg border border-border-default bg-bg-secondary shadow-xl p-1">
+                      {t.children.map(c => (
+                        <a
+                          key={c.id}
+                          href={`#${c.id}`}
+                          role="menuitem"
+                          onClick={(e) => { e.preventDefault(); handleTabChange(c.id); }}
+                          className={`block px-4 py-2 rounded-md text-sm font-semibold whitespace-nowrap transition-colors no-underline ${
+                            activeTab === c.id ? 'text-purple-light bg-purple/15' : 'text-text-primary/80 hover:text-text-primary hover:bg-bg-hover'
+                          }`}
+                        >
+                          {c.label}
+                        </a>
+                      ))}
+                    </div>
+                  </div>
+                )}
+              </div>
             ))}
           </div>
           <button
@@ -72,18 +121,19 @@ export function Navbar({ activeTab, onTabChange, theme, onToggleTheme }: NavbarP
       {mobileMenuOpen && (
         <div className="md:hidden border-t border-border-default bg-bg-primary/95 backdrop-blur-xl">
           <div className="px-4 py-3 space-y-1">
-            {tabs.map(t => (
+            {tabs.flatMap(t => (t.children ?? [t]).map(item => ({
+              id: item.id,
+              label: t.children ? `${t.label}: ${item.label}` : item.label,
+            }))).map(item => (
               <a
-                key={t.id}
-                href={`#${t.id}`}
-                onClick={(e) => { e.preventDefault(); handleTabChange(t.id); }}
+                key={item.id}
+                href={`#${item.id}`}
+                onClick={(e) => { e.preventDefault(); handleTabChange(item.id); }}
                 className={`block px-4 py-3 rounded-lg text-base font-semibold transition-colors no-underline ${
-                  activeTab === t.id
-                    ? 'text-purple-light bg-purple/15 border border-purple/30'
-                    : 'text-text-primary/80 hover:text-text-primary hover:bg-bg-hover border border-transparent'
+                  activeTab === item.id ? activeClass : inactiveClass
                 }`}
               >
-                {t.label}
+                {item.label}
               </a>
             ))}
           </div>

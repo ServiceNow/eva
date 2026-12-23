@@ -162,6 +162,18 @@ class TestSTTWERCodeSwitch:
         assert subs["code_switch_rescue_rate"].score == pytest.approx(0.111)
 
     @pytest.mark.asyncio
+    async def test_turn_empty_after_normalization_is_skipped(self):
+        metric = STTWERMetric(config={"language": "hi"})
+        ctx = make_metric_context(
+            intended_user_turns={1: "\u0964", 2: "मैं कल आऊंगा"},
+            transcribed_user_turns={1: "ok", 2: "मैं कल आऊंगा"},
+        )
+        result = await metric.compute(ctx)
+        assert result.error is None
+        assert result.details["num_turns"] == 1
+        assert result.score == 0.0
+
+    @pytest.mark.asyncio
     async def test_no_english_words_omits_wer_en(self):
         metric = STTWERMetric(config={"language": "hi"})
         ctx = make_metric_context(

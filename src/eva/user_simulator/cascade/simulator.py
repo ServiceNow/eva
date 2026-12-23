@@ -10,12 +10,13 @@ from pathlib import Path
 from typing import Any
 
 from eva.assistant.services.llm import LiteLLMClient
-from eva.models.config import CascadeSimulatorConfig, PerturbationConfig
+from eva.models.config import PERSONA_GENDER, CascadeSimulatorConfig, PerturbationConfig, gender_word
 from eva.user_simulator.audio_bridge import BotToBotAudioBridge
 from eva.user_simulator.base import AbstractUserSimulator
 from eva.user_simulator.cascade.stt import ScribeStreamingSTT
 from eva.user_simulator.cascade.tts import TTS_SAMPLE_RATE, CartesiaStreamingTTS
 from eva.utils.logging import get_logger
+from eva.utils.prompt_manager import get_prompt_manager
 
 logger = get_logger(__name__)
 
@@ -50,7 +51,6 @@ CLAUSE_MIN_WORDS = 3
 CLAUSE_BREAKS = ",;:\u2014\u2013"
 SENTENCE_BREAKS = ".?!"
 
-_PERSONA_GENDER = {1: "F", 2: "M"}
 _FENCE = re.compile(r"^```[a-z]*\s*|\s*```$", re.MULTILINE)
 
 END_CALL_DESCRIPTION = """Use this to end the phone call and hang up.
@@ -187,11 +187,20 @@ class CascadeUserSimulator(AbstractUserSimulator):
         self._kept_listening = 0
 
     @property
+    def caller_gender(self) -> str:
+        return PERSONA_GENDER.get(self.persona_config.get("user_persona_id"), "F")
+
+    @property
     def caller_voice(self) -> str:
-        gender = _PERSONA_GENDER.get(self.persona_config.get("user_persona_id"))
-        if gender == "M":
+        if self.caller_gender == "M":
             return self.simulator_config.male_voice
         return self.simulator_config.female_voice
+
+    def _build_prompt(self) -> str:
+        gender_instruction = get_prompt_manager().get_prompt(
+            "user_simulator.gender_instruction", gender_word=gender_word(self.caller_gender)
+        )
+        return super()._build_prompt() + "\n\n" + gender_instruction
 
     async def run_conversation(self) -> str:
         try:

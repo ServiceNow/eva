@@ -255,3 +255,17 @@ def test_spoken_symbol_matches_written_symbol(spoken: str, written: str):
 def test_code_only_symbol_kept_in_prose():
     # 골뱅이 is also a dish (sea snail): replaced only next to a code.
     assert _ko("골뱅이 무침 주세요") == "골뱅이 무침 주세요"
+
+
+@pytest.mark.parametrize(
+    "spelled,name,expected",
+    [
+        ("M A C", "Mac", "맥"),
+        ("D E A 번호", "DEA 번호", "디이에이 번호"),
+    ],
+)
+def test_spelled_letters_of_a_listed_name_are_read_as_the_name(spelled: str, name: str, expected: str):
+    # Korean joins three or more single letters before the loanword step, so a spelled-out
+    # name equals the name itself. Japanese keeps spelled letters apart (see
+    # test_spelled_out_letters_are_not_taken_for_a_name in the ja tests).
+    assert _ko(spelled) == _ko(name) == expected

@@ -105,6 +105,27 @@ class TestCreateSttService:
         svc = create_stt_service("assemblyai", params={"api_key": "k", "model": "universal-3-5-pro"})
         assert svc._settings.vad_threshold is None
 
+    def test_krisp_requires_api_key(self):
+        with pytest.raises(ValueError, match="api_key"):
+            create_stt_service("krisp", params={})
+
+    def test_krisp_language_hints_default_to_language_code(self):
+        svc = create_stt_service("krisp", params={"api_key": "k"}, language_code="fr-FR")
+        assert svc._language_hints == ["fr"]
+
+    def test_krisp_unsupported_language_has_no_hints(self):
+        svc = create_stt_service("krisp", params={"api_key": "k"}, language_code="ja-JP")
+        assert svc._language_hints is None
+
+    def test_krisp_explicit_hints_and_passthrough(self):
+        svc = create_stt_service(
+            "krisp",
+            params={"api_key": "k", "language_hints": ["de"], "vocabulary": ["EVA"], "usage_type": "custom"},
+        )
+        assert svc._language_hints == ["de"]
+        assert svc._vocabulary == ["EVA"]
+        assert svc._usage_type == "custom"
+
     def test_nvidia_requires_url(self):
         with pytest.raises(ValueError, match="url required"):
             create_stt_service("nvidia", params={"api_key": "k"})

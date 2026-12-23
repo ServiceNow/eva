@@ -75,6 +75,7 @@ class PhoneticRules:
     inherent_vowel: bool  # a consonant with no vowel sign carries a vowel (abugidas)
     no_inherent_vowel_before: frozenset[str]
     virama: str
+    nukta: str  # a dot under a consonant, between it and its vowel sign
     first_vowel: dict[str, str]  # vowel -> English letters it may be spelled with
     first_vowel_any: frozenset[str]  # vowels that match any English vowel
     first_vowel_glides: tuple[tuple[str, str, str], ...]  # (vowels, next letters, extra English letters)
@@ -97,6 +98,7 @@ class PhoneticRules:
             inherent_vowel=d.get("inherent_vowel", False),
             no_inherent_vowel_before=frozenset(d["vowels"] + signs),
             virama=d.get("virama", ""),
+            nukta=d.get("nukta", ""),
             first_vowel=d.get("first_vowel", {}),
             first_vowel_any=frozenset(d.get("first_vowel_any", "")),
             first_vowel_glides=tuple((g["vowels"], g["before"], g["adds"]) for g in d.get("first_vowel_glides", [])),
@@ -148,6 +150,8 @@ def native_key(word: str, rules: PhoneticRules) -> str:
             parts.append(key)
             # A consonant without a vowel sign or halant carries the inherent vowel.
             nxt = word[i + 1 : i + 2]
+            if rules.nukta and nxt == rules.nukta:  # nukta: look at what follows it
+                nxt = word[i + 2 : i + 3]
             if rules.inherent_vowel and nxt and nxt not in rules.no_inherent_vowel_before:
                 parts.append("|")
     return _dedupe(parts)
@@ -200,14 +204,16 @@ def _first_native_vowel(word: str, rules: PhoneticRules) -> str | None:
     for i, ch in enumerate(word):
         vowel = ch if ch in rules.first_vowel else None
         if vowel is None and ch in rules.consonant_keys:
-            nxt = word[i + 1 : i + 2]
+            # a nukta sits between consonant and vowel sign
+            skip = 2 if rules.nukta and word[i + 1 : i + 2] == rules.nukta else 1
+            nxt = word[i + skip : i + skip + 1]
             if rules.virama and nxt == rules.virama:
                 continue
             if nxt not in rules.first_vowel:
                 if rules.inherent_vowel:
                     return None  # inherent vowel
                 continue
-            vowel, i = nxt, i + 1
+            vowel, i = nxt, i + skip
         if vowel is None:
             if ch in rules.first_vowel_any:
                 return None

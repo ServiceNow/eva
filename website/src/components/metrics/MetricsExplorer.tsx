@@ -100,6 +100,28 @@ export function MetricsExplorer() {
           </div>
         </div>
 
+        <div className="mt-8 mb-6">
+          <h3 className="text-xl font-bold text-text-primary mb-2">Multilingual Aggregate Metrics</h3>
+          <p className="text-sm text-text-secondary leading-relaxed">
+            Two further aggregates summarize how a system performs across all nine languages at once. Both use only the scenarios scored in every language.
+          </p>
+        </div>
+
+        <div className="grid grid-cols-1 md:grid-cols-2 gap-4 mb-6">
+          <div className="rounded-xl border border-border-default bg-bg-secondary p-5">
+            <div className="text-base font-semibold text-text-primary mb-2">Multilingual pass@1</div>
+            <p className="text-sm text-text-secondary leading-relaxed">
+              For each scenario, the fraction of the nine languages in which it passes (all metrics in the category meet their thresholds), then averaged across scenarios. Measures how often a system succeeds across languages.
+            </p>
+          </div>
+          <div className="rounded-xl border border-border-default bg-bg-secondary p-5">
+            <div className="text-base font-semibold text-text-primary mb-2">Multilingual pass^k</div>
+            <p className="text-sm text-text-secondary leading-relaxed">
+              For each scenario, 1 if it passes in <em>every</em> language, otherwise 0, then averaged across scenarios. For English, which has several trials, a randomly drawn trial must pass. Measures whether a system succeeds consistently across languages.
+            </p>
+          </div>
+        </div>
+
       </div>
 
       {/* Debug & Validation Metrics */}

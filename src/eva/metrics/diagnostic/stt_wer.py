@@ -198,6 +198,9 @@ class STTWERMetric(CodeMetric):
             for turn_id in common_turn_ids:
                 ref = _BRACKET_PATTERN.sub("", context.intended_user_turns[turn_id]).strip()
                 hyp = _BRACKET_PATTERN.sub("", context.transcribed_user_turns[turn_id]).strip()
+                # jiwer rejects an empty reference: skip turns the Hindi rules reduce to nothing
+                if self.code_switch_languages and not normalize_text(ref, self.language).strip():
+                    continue
                 if ref and hyp:
                     evaluated_turn_ids.append(turn_id)
                     references.append(ref)
