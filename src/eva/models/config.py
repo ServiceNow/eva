@@ -273,7 +273,7 @@ class ModelConfig(BaseModel):
                         "s2s": get_model_alias_from_params(self.s2s_params) or self.s2s,
                         **_fetch_elevenlabs_agent_models(self.s2s_params),
                     }
-                if self.s2s in ("cartesia", "krisp"):
+                if self.s2s in ("cartesia", "krisp", "rime"):
                     # The model is the agent's LLM; name the framework too
                     return {"s2s": f"{self.s2s}-{get_model_alias_from_params(self.s2s_params)}"}
                 return {"s2s": get_model_alias_from_params(self.s2s_params)}
