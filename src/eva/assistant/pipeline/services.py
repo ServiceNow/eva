@@ -43,6 +43,7 @@ from pipecat.services.openai.realtime.events import (
 from pipecat.services.openai.realtime.llm import OpenAIRealtimeLLMService
 from pipecat.services.openai.stt import OpenAISTTService
 from pipecat.services.openai.tts import OpenAITTSService
+from pipecat.services.rime.realtime.llm import RimeRealtimeLLMService
 from pipecat.services.smallest.stt import SmallestSTTService
 from pipecat.services.smallest.tts import SmallestTTSService
 from pipecat.services.soniox.stt import SonioxSTTService
@@ -53,6 +54,8 @@ from pipecat.services.xai.stt import XAISTTService
 from pipecat.services.xai.tts import XAITTSService
 from pipecat.transcriptions.language import Language
 from pipecat.utils.text.base_text_filter import BaseTextFilter
+from rimelabs_sdk import Rime
+from rimelabs_sdk.realtime import TurnDetection
 from websockets.asyncio.client import connect as websocket_connect
 
 from eva.assistant.pipeline.alm_base import BaseALMClient
@@ -893,10 +896,65 @@ def create_realtime_llm_service(
             ),
         )
 
+    elif model_lower == "rime":
+        return create_rime_realtime_service(system_prompt, params, pipecat_tools)
+
     else:
         raise ValueError(
-            f"Unknown realtime model: {model}. Available: gpt-realtime, ultravox, gemini-live, apriel-voice"
+            f"Unknown realtime model: {model}. Available: gpt-realtime, ultravox, gemini-live, apriel-voice, rime"
         )
+
+
+class EvaRimeRealtimeLLMService(RimeRealtimeLLMService):
+    """Rime Prism service that owns a client built from the run's API key.
+
+    Pipecat leaves an injected client open, so this subclass closes it on cleanup.
+    """
+
+    def __init__(self, *, api_key: str, **kwargs):
+        self._eva_rime_client = Rime(api_key=api_key)
+        super().__init__(client=self._eva_rime_client, **kwargs)
+
+    async def cleanup(self):
+        try:
+            await super().cleanup()
+        finally:
+            await self._eva_rime_client.close()
+
+
+def create_rime_realtime_service(
+    system_prompt: str, params: dict[str, Any], pipecat_tools: ToolsSchema | None
+) -> EvaRimeRealtimeLLMService:
+    """Create a Rime Prism realtime (speech-to-speech) service.
+
+    Supported ``params`` keys:
+        api_key: Rime API key.
+        model: Must be "prism".
+        endpoint: Prism WebSocket URL; omitted uses the Rime SDK default.
+        voice: Prism voice; omitted uses the server default.
+        speed: Speech speed, 0.85 to 1.3.
+        interrupt_on_speech: Whether Prism stops its reply when the user speaks (default True).
+            Server-side only: pipecat still interrupts playback on every Prism speech start.
+        turn_detection: Dict of ``rimelabs_sdk.realtime.TurnDetection`` fields
+            (eagerness, end_of_turn_timeout_ms, end_of_turn_min_silence_ms,
+            interrupt_min_words, interrupt_phrases, acknowledgment_phrases).
+    """
+    endpoint = params.get("endpoint")
+    turn_detection = TurnDetection(**params["turn_detection"]) if params.get("turn_detection") else None
+    logger.info(f"Using Rime Realtime LLM: {params['model']}, endpoint {endpoint or 'SDK default'}")
+    return EvaRimeRealtimeLLMService(
+        api_key=params["api_key"],
+        endpoint=endpoint,
+        turn_detection=turn_detection,
+        settings=RimeRealtimeLLMService.Settings(
+            model=params["model"],
+            system_instruction=system_prompt,
+            tools=pipecat_tools,
+            voice=params.get("voice"),
+            speed=params.get("speed"),
+            interrupt_on_speech=params.get("interrupt_on_speech", True),
+        ),
+    )
 
 
 def get_openai_session_properties(

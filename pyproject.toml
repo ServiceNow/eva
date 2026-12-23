@@ -55,6 +55,7 @@ dependencies = [
     "regex>=2023.0.0",
     "more-itertools>=10.0.0",
     "statsmodels>=0.14.6",
+    "rimelabs-sdk==0.1.0a31",
 ]
 
 [project.optional-dependencies]

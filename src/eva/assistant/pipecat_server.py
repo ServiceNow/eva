@@ -25,6 +25,7 @@ from pipecat.processors.aggregators.llm_response_universal import (
     AssistantTurnStoppedMessage,
     LLMContextAggregatorPair,
     LLMUserAggregatorParams,
+    UserTurnMessageAddedMessage,
     UserTurnStoppedMessage,
 )
 from pipecat.serializers.twilio import TwilioFrameSerializer
@@ -50,6 +51,7 @@ from eva.assistant.pipeline.audio_llm_processor import (
 from eva.assistant.pipeline.observers import BenchmarkLogObserver, MetricsFileObserver, WallClock
 from eva.assistant.pipeline.realtime_llm import InstrumentedRealtimeLLMService
 from eva.assistant.pipeline.services import (
+    EvaRimeRealtimeLLMService,
     create_audio_llm_client,
     create_realtime_llm_service,
     create_stt_service,
@@ -135,9 +137,6 @@ class PipecatAssistantServer(AbstractAssistantServer):
         # Set in _create_pipeline for the cascade / audio-LLM flavors; hosts the turn-end
         # fallback timer so notify_conversation_ending() can latch it off at session end.
         self._user_observer: UserObserver | None = None
-
-        # Wall-clock captured at on_user_turn_started for non-instrumented S2S models
-        self._user_turn_started_wall_ms: str | None = None
 
         # Override audio sample rate for pipecat
         self._audio_sample_rate = SAMPLE_RATE
@@ -252,6 +251,8 @@ class PipecatAssistantServer(AbstractAssistantServer):
             audio_llm_processor = None
             audio_llm_audio_collector = None
             alm_client = None
+            # Rime Prism detects turns server-side, so it keeps the turn strategies it recommends.
+            use_service_turn_strategies = False
             if self.pipeline_config.pipeline_type == PipelineType.S2S:
                 realtime_llm = create_realtime_llm_service(
                     self.pipeline_config.s2s,
@@ -262,6 +263,7 @@ class PipecatAssistantServer(AbstractAssistantServer):
                 )
                 if not isinstance(realtime_llm, InstrumentedRealtimeLLMService):
                     self.non_instrumented_realtime_llm = True
+                use_service_turn_strategies = isinstance(realtime_llm, EvaRimeRealtimeLLMService)
 
                 async def _realtime_tool_handler(params) -> None:
                     """Wraps tool execution to record calls/responses in the audit log."""
@@ -376,7 +378,8 @@ class PipecatAssistantServer(AbstractAssistantServer):
                 context,
                 user_params=LLMUserAggregatorParams(
                     vad_analyzer=vad_analyzer,
-                    user_turn_strategies=user_turn_strategies,
+                    # None adopts the service's recommended external strategies, driven by its turn events.
+                    user_turn_strategies=None if use_service_turn_strategies else user_turn_strategies,
                 ),
             )
 
@@ -735,7 +738,10 @@ class PipecatAssistantServer(AbstractAssistantServer):
         async def on_client_disconnected(transport, client):
             logger.info("Pipeline client disconnected")
             await audiobuffer.stop_recording()
-            await user_aggregator.reset()
+            # Non-instrumented realtime services log user text once it reaches the context. Keep
+            # the pending text so pipecat writes it on CancelFrame instead of dropping the last turn.
+            if not self.non_instrumented_realtime_llm:
+                await user_aggregator.reset()
             await assistant_aggregator.reset()
             await task.queue_frames([CancelFrame()])
 
@@ -792,24 +798,21 @@ class PipecatAssistantServer(AbstractAssistantServer):
                 # Turn finalization is driven by the AudioLLMUserAudioCollector, which
                 # pushes LLMContextFrame through the ParallelPipeline on UserStoppedSpeakingFrame.
                 pass
-            elif self.non_instrumented_realtime_llm:
-                # Non-instrumented realtime fallback (e.g. Ultravox)
-                if message.content:
-                    self.audit_log.append_user_input(
-                        message.content,
-                        timestamp_ms=self._user_turn_started_wall_ms,
-                    )
-                    self._user_turn_started_wall_ms = None
-                    await self._save_transcript_message_from_turn(
-                        role="user", content=message.content, timestamp=self._user_turn_started_wall_ms
-                    )
+            # Non-instrumented realtime services (Ultravox, Gemini Live, Rime) run in pipecat's
+            # realtime mode, where message.content is None here; on_user_turn_message_added logs them.
+
+        @user_aggregator.event_handler("on_user_turn_message_added")
+        async def on_user_turn_message_added(aggregator, message: UserTurnMessageAddedMessage):
+            """Log the user text of non-instrumented realtime services once it reaches the context."""
+            if not self.non_instrumented_realtime_llm or not message.content:
+                return
+            timestamp_ms = convert_to_epoch_ms(message.timestamp) if message.timestamp else current_timestamp_ms()
+            self.audit_log.append_user_input(message.content, timestamp_ms=timestamp_ms)
+            await self._save_transcript_message_from_turn(role="user", content=message.content, timestamp=timestamp_ms)
 
         @user_aggregator.event_handler("on_user_turn_started")
         async def on_user_turn_started(aggregator, strategy):
             logger.info(f"User turn started (strategy: {strategy.__class__.__name__})")
-            # Capture wall-clock for non-instrumented S2S models so the audit log
-            # timestamp reflects when the user actually started speaking.
-            self._user_turn_started_wall_ms = current_timestamp_ms()
 
         # Assistant turn events (for logging)
         @assistant_aggregator.event_handler("on_assistant_turn_stopped")
