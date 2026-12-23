@@ -192,6 +192,53 @@ async def test_metric_scores_spoken_date_as_correct():
 
 
 @pytest.mark.parametrize(
+    "a,b",
+    [
+        # product and system names, with a particle
+        ("Confluence에 로그인할 수 없어요", "컨플루언스에 로그인할 수 없어요"),
+        ("Slack으로 보내 주세요", "슬랙으로 보내 주세요"),
+        ("Mac이 느려요", "맥이 느려요"),
+        ("Slack밖에 안 돼요", "슬랙밖에 안 돼요"),  # only Slack works
+        ("Zoom마저 끊겨요", "줌마저 끊겨요"),  # even Zoom drops
+        ("데이터 독", "Datadog"),
+        ("Adobe Creative Cloud", "어도비 크리에이티브 클라우드"),
+        ("액티브 디렉터리", "Active Directory"),
+        # acronyms said as Hangul letter names
+        ("VPN이 안 돼요", "브이피엔이 안 돼요"),
+        ("ID를 알려주세요", "아이디를 알려주세요"),
+        ("IT 팀", "아이티 팀"),
+        # airline: cities, brand, cabin classes
+        ("Chicago행 비행기", "시카고행 비행기"),
+        ("뉴워크", "Newark"),
+        ("San Jose", "새너제이"),
+        ("SkyWay", "스카이웨이"),
+        ("Main Cabin", "메인 캐빈"),
+        # medical / HR: insurers and states
+        ("Coverys", "커버리스"),
+        ("매그 뮤추얼", "MagMutual"),
+        ("North Carolina", "노스캐롤라이나"),
+    ],
+)
+def test_loanwords_latin_and_hangul_equivalent(a: str, b: str):
+    assert _ko(a) == _ko(b)
+
+
+@pytest.mark.parametrize(
+    "text,expected",
+    [
+        ("맥주 한 잔", "맥주 1잔"),
+        ("델타 항공", "델타 항공"),
+        ("아이디어", "아이디어"),
+        ("시카고피자", "시카고피자"),
+        ("Dellwood", "dellwood"),
+    ],
+)
+def test_loanword_inside_a_longer_word_unchanged(text: str, expected: str):
+    # Only whole words, or a word followed by a particle, are mapped.
+    assert _ko(text) == expected
+
+
+@pytest.mark.parametrize(
     "spoken,written",
     [
         ("A B C 하이픈 일 이 삼", "ABC-123"),
@@ -208,3 +255,17 @@ def test_spoken_symbol_matches_written_symbol(spoken: str, written: str):
 def test_code_only_symbol_kept_in_prose():
     # 골뱅이 is also a dish (sea snail): replaced only next to a code.
     assert _ko("골뱅이 무침 주세요") == "골뱅이 무침 주세요"
+
+
+@pytest.mark.parametrize(
+    "spelled,name,expected",
+    [
+        ("M A C", "Mac", "맥"),
+        ("D E A 번호", "DEA 번호", "디이에이 번호"),
+    ],
+)
+def test_spelled_letters_of_a_listed_name_are_read_as_the_name(spelled: str, name: str, expected: str):
+    # Korean joins three or more single letters before the loanword step, so a spelled-out
+    # name equals the name itself. Japanese keeps spelled letters apart (see
+    # test_spelled_out_letters_are_not_taken_for_a_name in the ja tests).
+    assert _ko(spelled) == _ko(name) == expected

@@ -5,6 +5,7 @@ normalize to the same string when they say the same thing, and ordinary
 words are not turned into letters or digits.
 """
 
+import jiwer
 import pytest
 
 from eva.metrics.diagnostic.stt_wer import STTWERMetric
@@ -122,10 +123,75 @@ def test_punctuation_and_spaces_equivalent(a: str, b: str):
         ("振替", "振り替え"),
         ("何とか", "なんとか"),
         ("合っています", "あっています"),
+        # product names: Latin vs katakana, and katakana spelling variants
+        ("コンフルエンスにログインできません", "Confluenceにログインできません"),
+        ("データドッグ", "Datadog"),
+        ("ウィンドウズ", "Windows"),
+        ("ウインドウズ", "Windows"),
+        ("ワイファイ", "Wi-Fi"),
+        ("スラック", "Slack"),
+        ("マイクロソフト", "Microsoft"),
+        ("フィグマ", "Figma"),
+        ("セールスフォース", "Salesforce"),
     ],
 )
 def test_spelling_variants_equivalent(a: str, b: str):
     assert _ja(a) == _ja(b)
+
+
+@pytest.mark.parametrize(
+    "a,b",
+    [
+        # multi-word names, with or without spaces
+        ("Adobe Creative Cloud", "アドビクリエイティブクラウド"),
+        ("AdobeCreativeCloud", "アドビクリエイティブクラウド"),
+        ("Active Directory", "アクティブディレクトリー"),
+        ("Production Deploy Access", "プロダクションデプロイアクセス"),
+        # airline: cities, brand, cabin classes
+        ("シカゴ行きの便", "Chicago行きの便"),
+        ("Los Angeles", "ロサンゼルス"),
+        ("SkyWay", "スカイウェイ"),
+        ("Main Cabin", "メインキャビン"),
+        # medical / HR: insurers and states
+        ("Mag Mutual", "マグミューチュアル"),
+        ("MagMutual", "マグミューチュアル"),
+        ("Coverys", "カバリズ"),
+        ("ペンシルベニア", "Pennsylvania"),
+        ("North Carolina", "ノースカロライナ"),
+    ],
+)
+def test_names_from_all_domains_equivalent(a: str, b: str):
+    assert _ja(a) == _ja(b)
+
+
+@pytest.mark.parametrize(
+    "a,b",
+    [
+        ("ITチーム", "IT チーム"),
+        ("ITチーム", "アイティー チーム"),
+        ("VPNチーム", "VPN チーム"),
+        ("CRMシステム", "CRM システム"),
+    ],
+)
+def test_acronym_before_a_katakana_word(a: str, b: str):
+    # Acronyms go through the spelled-code mapping, not the loanword lexicon: the
+    # lexicon would turn IT into アイティー glued to チーム, which no longer reads as a code.
+    assert _ja(a) == _ja(b)
+
+
+def test_product_names_compare_in_katakana():
+    assert _ja("Confluence") == "コンフルエンス"
+
+
+@pytest.mark.parametrize("hypothesis", ["コンフュエンス", "コンフレンス"])
+def test_near_miss_katakana_spelling_gets_partial_credit(hypothesis: str):
+    # Against the Latin reference this used to be a 100% character error.
+    assert jiwer.cer(_ja("Confluence"), _ja(hypothesis)) < 0.35
+
+
+@pytest.mark.parametrize("text", ["モデル", "デルタ航空", "Dellwood"])
+def test_product_name_inside_a_longer_word_unchanged(text: str):
+    assert _ja(text) == text.lower()
 
 
 def test_fillers_only_removed_at_word_start():
@@ -181,3 +247,9 @@ def test_leading_zeros_are_kept(a: str, b: str):
 def test_words_that_carry_meaning_are_kept(text: str, word: str):
     # Only hesitation sounds are removed as fillers.
     assert word in _ja(text)
+
+
+def test_spelled_out_letters_are_not_taken_for_a_name():
+    # "m a c" is a spelled code, not the name Mac: it must still equal the katakana letter names
+    assert normalize_text("コードは M A C 4", "ja") == normalize_text("コードは エム エー シー 4", "ja")
+    assert normalize_text("Wi-Fi", "ja") == normalize_text("ワイファイ", "ja")
