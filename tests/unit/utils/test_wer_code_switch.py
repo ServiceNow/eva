@@ -5,7 +5,13 @@ import json
 import jiwer
 import pytest
 
-from eva.utils.wer_normalization.code_switch import phonetic_match, reconcile_code_switch, tag_token
+from eva.utils.wer_normalization.code_switch import (
+    _first_devanagari_vowel,
+    devanagari_key,
+    phonetic_match,
+    reconcile_code_switch,
+    tag_token,
+)
 from eva.utils.wer_normalization.engine import CONFIGS_DIR, LanguageConfig
 
 
@@ -308,3 +314,10 @@ def test_english_view_rescues_next_to_a_lexicon_word(ref, hyp, rescued):
 def test_romanized_hindi_counts_as_correct(deva, latin):
     # Hindi written in Latin script by the STT is the same word: the phonetic matcher accepts it.
     assert phonetic_match(deva, latin)
+
+
+def test_nukta_does_not_hide_first_vowel_or_inherent_vowel():
+    assert _first_devanagari_vowel("फ़ोन") == "o"
+    assert _first_devanagari_vowel("ज़ूम") == "uo"
+    # the inherent vowel after a nukta consonant keeps a repeated consonant apart
+    assert devanagari_key("ज़जर") == "jjr"

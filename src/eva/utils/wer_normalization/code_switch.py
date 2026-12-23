@@ -119,6 +119,8 @@ def devanagari_key(word: str) -> str:
             parts.append(_DEVANAGARI_KEY[ch])
             # A consonant without a vowel sign or halant carries the inherent vowel.
             nxt = word[i + 1 : i + 2]
+            if nxt == "़":  # nukta: look at what follows it
+                nxt = word[i + 2 : i + 3]
             if nxt and nxt not in _DEVANAGARI_VOWELS and nxt not in "्ंँः़":
                 parts.append("|")
     return _dedupe(parts)
@@ -175,12 +177,13 @@ def _first_devanagari_vowel(word: str) -> str | None:
     for i, ch in enumerate(word):
         vowel = ch if ch in _FIRST_VOWEL else None
         if vowel is None and ch in _DEVANAGARI_KEY and ch not in "ंँःृ":
-            nxt = word[i + 1 : i + 2]
+            skip = 2 if word[i + 1 : i + 2] == "़" else 1  # a nukta sits between consonant and vowel sign
+            nxt = word[i + skip : i + skip + 1]
             if nxt == "्":
                 continue
             if nxt not in _FIRST_VOWEL:
                 return None  # inherent vowel
-            vowel, i = nxt, i + 1
+            vowel, i = nxt, i + skip
         if vowel is None:
             if ch == "अ":
                 return None
