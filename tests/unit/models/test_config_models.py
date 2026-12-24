@@ -55,7 +55,7 @@ MODEL_LIST = [
 ]
 
 # The default (cascade) user simulator requires these keys when a RunConfig is built.
-_SIMULATOR_KEYS_ENV = {"ELEVENLABS_API_KEY": "test_key", "CARTESIA_API_KEY": "test_key"}
+_SIMULATOR_KEYS_ENV = {"ELEVENLABS_API_KEY": "test_key", "CARTESIA_API_KEY": "test_key", "OPENAI_API_KEY": "test_key"}
 _EVA_MODEL_LIST_ENV = {"EVA_MODEL_LIST": json.dumps(MODEL_LIST)} | _SIMULATOR_KEYS_ENV
 _BASE_ENV = _EVA_MODEL_LIST_ENV | {
     "EVA_MODEL__LLM": "gpt-5.2",
