@@ -4,16 +4,14 @@ import asyncio
 import base64
 import json
 import time
-from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
-import yaml
+from openai import omit
 
 from eva.assistant.openai_live_server import (
     ASSISTANT_QUIET_FLUSH_MS,
-    BACKCHANNEL_POLICIES,
     FORWARD_SILENCE_HOLD_MS,
     INTERRUPT_TAIL_MS,
     LIVE_INPUT_MAX_LEAD_S,
@@ -23,108 +21,11 @@ from eva.assistant.openai_live_server import (
     OpenAILiveAssistantServer,
     TurnEvent,
     TurnTracker,
-    build_function_tools,
-    build_live_instructions,
     build_session_config,
-    drop_empty_optional_args,
-    load_live_prompts,
-    optional_param_names,
-    with_current_date,
 )
 from eva.models.agents import AgentConfig, AgentTool, AgentToolParameter
 from eva.models.config import ModelConfig
 from eva.utils.audio_utils import pcm16_24k_to_mulaw_8k
-from eva.utils.culture import get_language_addendum
-
-REPO_ROOT = Path(__file__).resolve().parents[3]
-AIRLINE_YAML = REPO_ROOT / "configs" / "agents" / "airline_agent.yaml"
-
-
-def _write_agent_dir(tmp_path: Path, gpt_live: dict | None) -> Path:
-    agent_yaml = tmp_path / "airline_agent.yaml"
-    agent_yaml.write_text("id: agent_airline\n", encoding="utf-8")
-    if gpt_live is not None:
-        live_dir = tmp_path / "gpt-live"
-        live_dir.mkdir()
-        (live_dir / "airline_agent.yaml").write_text(yaml.safe_dump(gpt_live), encoding="utf-8")
-    return agent_yaml
-
-
-class TestBackchannelPolicy:
-    @pytest.mark.parametrize(
-        ("mode", "expected"),
-        [("auto", BACKCHANNEL_POLICIES["auto"]), ("off", "Don't use backchannels.")],
-    )
-    def test_server_substitutes_configured_policy_into_frontend_prompt(self, tmp_path, mode, expected):
-        agent_yaml = _write_agent_dir(
-            tmp_path, {"frontend_instructions": "Policy: {backchannel_policy}", "backend_instructions": "BACK"}
-        )
-        model_config = ModelConfig(s2s="gpt-live-1", s2s_params=S2S_PARAMS, backchanneling=mode)
-        with patch("eva.assistant.base_server.ToolExecutor"):
-            srv = OpenAILiveAssistantServer(
-                current_date_time="2026-10-28 12:00",
-                pipeline_config=model_config,
-                agent=_agent(),
-                agent_config_path=str(agent_yaml),
-                scenario_db_path=str(tmp_path / "db.json"),
-                output_dir=tmp_path / "out",
-                port=0,
-                conversation_id="conv",
-            )
-        assert srv._frontend_instructions.endswith(f"Policy: {expected}")
-
-
-class TestWithCurrentDate:
-    def test_prefixes_the_date(self):
-        assert with_current_date("prompt", "2026-10-28 12:00") == "Today is 2026-10-28 12:00.\n\nprompt"
-
-
-class TestLoadLivePrompts:
-    def test_reads_sibling_gpt_live_file(self, tmp_path):
-        agent_yaml = _write_agent_dir(
-            tmp_path, {"frontend_instructions": "voice prompt", "backend_instructions": "backend prompt"}
-        )
-        assert load_live_prompts(agent_yaml) == ("voice prompt", "backend prompt")
-
-    def test_accepts_string_path(self, tmp_path):
-        agent_yaml = _write_agent_dir(tmp_path, {"frontend_instructions": "f", "backend_instructions": "b"})
-        assert load_live_prompts(str(agent_yaml)) == ("f", "b")
-
-    def test_missing_file_raises_value_error(self, tmp_path):
-        agent_yaml = _write_agent_dir(tmp_path, None)
-        with pytest.raises(ValueError, match="gpt-live"):
-            load_live_prompts(agent_yaml)
-
-    @pytest.mark.parametrize("missing", ["frontend_instructions", "backend_instructions"])
-    def test_missing_key_raises_value_error(self, tmp_path, missing):
-        prompts = {"frontend_instructions": "f", "backend_instructions": "b"}
-        del prompts[missing]
-        agent_yaml = _write_agent_dir(tmp_path, prompts)
-        with pytest.raises(ValueError, match=missing):
-            load_live_prompts(agent_yaml)
-
-    def test_blank_key_raises_value_error(self, tmp_path):
-        agent_yaml = _write_agent_dir(tmp_path, {"frontend_instructions": "  ", "backend_instructions": "b"})
-        with pytest.raises(ValueError, match="frontend_instructions"):
-            load_live_prompts(agent_yaml)
-
-
-class TestBuildFunctionTools:
-    def test_tools_are_flat_function_definitions(self):
-        agent = AgentConfig.from_yaml(AIRLINE_YAML)
-        tools = build_function_tools(agent)
-        assert len(tools) == len(agent.tools) > 0
-        for tool in tools:
-            assert set(tool) == {"type", "name", "description", "parameters"}
-            assert tool["type"] == "function"
-            assert tool["parameters"]["type"] == "object"
-            assert set(tool["parameters"]) == {"type", "properties", "required"}
-        assert tools[0]["name"] == agent.tools[0].function_name
-
-    def test_agent_without_tools_gives_empty_list(self):
-        agent = AgentConfig.from_yaml(AIRLINE_YAML).model_copy(update={"tools": []})
-        assert build_function_tools(agent) == []
-
 
 _BASE = {
     "model": "gpt-live-1",
@@ -322,6 +223,22 @@ class TestTurnTracker:
         assert t.tick(1000 + ASSISTANT_QUIET_FLUSH_MS - 1) == []
         assert t.tick(1000 + ASSISTANT_QUIET_FLUSH_MS) == [TurnEvent("assistant", "Hello.", "1000")]
 
+    def test_a_dotted_abbreviation_is_not_a_sentence_end_for_the_tool_call_split(self):
+        t = TurnTracker()
+        t.on_output_transcript("Sure. I'll check fares that fit by 4 p.m.", 1000)
+        assert t.on_tool_call(1100) == []
+        assert t.on_output_transcript(" and confirm the total cost.", 1200) == [
+            TurnEvent("assistant", "Sure. I'll check fares that fit by 4 p.m. and confirm the total cost.", "1000")
+        ]
+
+    def test_an_acknowledgement_ending_in_an_abbreviation_still_ends_after_the_quiet_time(self):
+        t = TurnTracker()
+        t.on_output_transcript("Your flight leaves at 9 a.m.", 1000)
+        assert t.on_tool_call(1100) == []
+        assert t.tick(1000 + ASSISTANT_QUIET_FLUSH_MS) == [
+            TurnEvent("assistant", "Your flight leaves at 9 a.m.", "1000")
+        ]
+
     def test_tool_call_mid_sentence_defers_the_split_to_the_sentence_end(self):
         t = TurnTracker()
         t.on_output_transcript("Okay, let's find your", 1000)
@@ -384,41 +301,23 @@ class TestTurnTracker:
         assert t.finalize(9000) == [TurnEvent("assistant", "ご予約が見つかりました。", "1200")]
 
 
-class TestEmptyOptionalArgs:
-    def test_optional_param_names_per_tool(self):
-        tool = AgentTool(
-            id="t",
-            name="rebook_flight",
-            description="d",
-            required_parameters=["confirmation_number"],
-            optional_parameters=[AgentToolParameter(name="flight_number"), "new_fare_class"],
-        )
-        agent = AgentConfig(
-            id="a", name="A", description="d", role="r", instructions="i", tool_module_path="m", tools=[tool]
-        )
-        assert optional_param_names(agent) == {"rebook_flight": {"flight_number", "new_fare_class"}}
-
-    def test_empty_optional_values_are_dropped(self):
-        args = {"confirmation_number": "M9M6FJ", "flight_number": "", "new_fare_class": None, "waive": False}
-        kept, dropped = drop_empty_optional_args(args, {"flight_number", "new_fare_class", "waive"})
-        assert kept == {"confirmation_number": "M9M6FJ", "waive": False}
-        assert dropped == ["flight_number", "new_fare_class"]
-
-    def test_empty_required_values_are_kept(self):
-        kept, dropped = drop_empty_optional_args({"confirmation_number": ""}, {"flight_number"})
-        assert kept == {"confirmation_number": ""}
-        assert dropped == []
-
-
 def _bare_server(execute_tool=None) -> OpenAILiveAssistantServer:
     """Instance without running __init__ (skips agent/tool-executor setup)."""
     srv = object.__new__(OpenAILiveAssistantServer)
     srv._pending_calls = {}
+    srv._step_retries = {}
+    srv._retry_tasks = set()
+    srv._backend_text = {}
     srv._delegation_started = {}
     srv._optional_params = {}
     srv._fw_log = MagicMock()
+    srv.audit_log = MagicMock()
     srv.execute_tool = execute_tool or AsyncMock(return_value={"ok": True})
     return srv
+
+
+def _fw_records(srv: OpenAILiveAssistantServer, kind: str) -> list[dict]:
+    return [c.args[1] for c in srv._fw_log.write.call_args_list if c.args[0] == kind]
 
 
 def _response_event(inner: dict, delegation_id: str | None = "d1") -> SimpleNamespace:
@@ -459,15 +358,16 @@ class TestDelegatedToolCalls:
         execute.assert_awaited_once_with("lookup_booking", {"confirmation_number": "ABC123"})
         output = json.dumps({"name": "Zoë", "found": True}, ensure_ascii=False)
         assert calls == [("item", "call_1", output), ("create",)]
-        srv._fw_log.write.assert_called_once_with(
-            "tool_call",
+        assert _fw_records(srv, "tool_call") == [
             {
                 "frame": "tool_call",
                 "tool_name": "lookup_booking",
                 "arguments": {"confirmation_number": "ABC123"},
                 "result": {"name": "Zoë", "found": True},
-            },
-        )
+            }
+        ]
+        (step,) = _fw_records(srv, "delegation_response_done")
+        assert step["delegation_id"] == "d1" and step["status"] == "completed"
 
     async def test_two_parallel_calls_send_outputs_in_call_order_then_one_response_create(self):
         async def execute(name, arguments):
@@ -510,7 +410,7 @@ class TestDelegatedToolCalls:
         await srv._on_response_event(_call_done("call_1", "rebook_flight", args), conn)
         await srv._on_response_event(_completed(), conn)
         srv.execute_tool.assert_awaited_once_with("rebook_flight", {"confirmation_number": "M9M6FJ"})
-        assert srv._fw_log.write.call_args.args[1]["arguments"] == {"confirmation_number": "M9M6FJ"}
+        assert _fw_records(srv, "tool_call")[0]["arguments"] == {"confirmation_number": "M9M6FJ"}
 
     async def test_pending_calls_are_cleared_after_completion(self):
         srv = _bare_server()
@@ -546,7 +446,10 @@ class TestDelegatedToolCalls:
         await srv._on_response_event(_call_done("call_1", "t", "{}"), conn)
         await srv._on_response_event(_completed(), conn)
         assert [c[0] for c in calls] == ["item", "create"]
-        assert "boom" in json.loads(calls[0][2])["error"]
+        output = json.loads(calls[0][2])
+        assert output["status"] == "error" and "boom" in output["message"]
+        # execute_tool logged the call; the failure completes its audit pair.
+        srv.audit_log.append_tool_response.assert_called_once_with("t", output)
 
     async def test_one_failing_call_does_not_block_the_other_outputs(self):
         async def execute(name, arguments):
@@ -562,14 +465,23 @@ class TestDelegatedToolCalls:
         assert [c[:2] for c in calls] == [("item", "call_a"), ("item", "call_b"), ("create",)]
         assert json.loads(calls[1][2]) == {"ok": "good"}
 
-    @pytest.mark.parametrize("inner_type", ["response.failed", "response.incomplete"])
-    async def test_failed_backend_response_drops_pending_calls(self, inner_type):
+    async def test_incomplete_backend_response_drops_pending_calls(self):
         srv = _bare_server()
         conn, calls = _recording_conn()
         await srv._on_response_event(_call_done("call_1", "t", "{}"), conn)
-        await srv._on_response_event(_response_event({"type": inner_type}), conn)
+        await srv._on_response_event(_response_event({"type": "response.incomplete"}), conn)
         assert calls == []
         assert srv._pending_calls == {}
+
+    async def test_failed_backend_response_gets_its_outputs_and_is_retried(self):
+        srv = _bare_server()
+        conn, calls = _recording_conn()
+        await srv._on_response_event(_call_done("call_1", "t", "{}"), conn)
+        failed = {"type": "response.failed", "response": {"error": {"code": "server_error", "message": "x"}}}
+        await srv._on_response_event(_response_event(failed), conn)
+        assert [c[0] for c in calls] == ["item", "create"]
+        (step,) = _fw_records(srv, "delegation_response_done")
+        assert step["status"] == "failed" and step["error"] == "x"
 
 
 S2S_PARAMS = {"model": "gpt-live-1", "api_key": "sk-test", "delegation_model": "gpt-6-luna"}
@@ -594,12 +506,8 @@ def _agent() -> AgentConfig:
     )
 
 
-def _make_server(
-    tmp_path, s2s_params=None, prompts=True, parallel_tool_calls=None, language="en"
-) -> OpenAILiveAssistantServer:
-    agent_yaml = _write_agent_dir(
-        tmp_path, {"frontend_instructions": "FRONT", "backend_instructions": "BACK"} if prompts else None
-    )
+def _make_server(tmp_path, s2s_params=None, parallel_tool_calls=None, language="en") -> OpenAILiveAssistantServer:
+    agent_yaml = tmp_path / "airline_agent.yaml"
     model_config = ModelConfig(
         s2s="gpt-live-1",
         s2s_params=S2S_PARAMS if s2s_params is None else s2s_params,
@@ -620,44 +528,27 @@ def _make_server(
 
 
 class TestServerInit:
-    def test_language_addendum_reaches_voice_and_delegation_prompts(self, tmp_path):
-        addendum = get_language_addendum("ja")
-        cfg = _make_server(tmp_path, language="ja")._build_session_config()
-        assert cfg["instructions"] == f"Today is 2026-10-28 12:00.\n\nFRONT\n\n{addendum}"
-        assert cfg["delegation"]["responses"]["instructions"] == f"Today is 2026-10-28 12:00.\n\nBACK\n\n{addendum}"
-
-    def test_english_gets_no_language_addendum(self, tmp_path):
-        assert build_live_instructions(
-            _write_agent_dir(tmp_path, {"frontend_instructions": "F", "backend_instructions": "B"}), "en", "auto"
-        ) == ("F", "B")
-
     @pytest.mark.parametrize("missing", ["model", "api_key", "delegation_model"])
     def test_missing_required_s2s_param_raises_value_error(self, tmp_path, missing):
         params = {k: v for k, v in S2S_PARAMS.items() if k != missing}
         with pytest.raises(ValueError, match=missing):
             _make_server(tmp_path, params)
 
-    def test_missing_gpt_live_prompt_file_raises_value_error(self, tmp_path):
-        with pytest.raises(ValueError, match="gpt-live"):
-            _make_server(tmp_path, prompts=False)
-
-    def test_session_config_uses_s2s_params_and_pipeline_flag(self, tmp_path):
+    def test_session_config_uses_the_shared_prompts_s2s_params_and_pipeline_flag(self, tmp_path):
         params = {**S2S_PARAMS, "voice": "cedar", "delegation_reasoning_effort": "low", "acknowledgement_delay_ms": 100}
         srv = _make_server(tmp_path, params, parallel_tool_calls=True)
         cfg = srv._build_session_config()
         assert cfg["model"] == "gpt-live-1"
-        assert cfg["instructions"] == "Today is 2026-10-28 12:00.\n\nFRONT"
+        assert cfg["instructions"] == srv._frontend_instructions
+        assert "Today is 2026-10-28 12:00." in cfg["instructions"] and "<|SpawnThinking|>" in cfg["instructions"]
         assert cfg["audio"]["output"]["voice"] == "cedar"
         responses = cfg["delegation"]["responses"]
         assert responses["model"] == "gpt-6-luna"
-        assert responses["instructions"] == "Today is 2026-10-28 12:00.\n\nBACK"
+        assert responses["instructions"] == srv._backend_instructions
         assert responses["reasoning"] == {"effort": "low"}
         assert responses["parallel_tool_calls"] is True
         assert [t["name"] for t in responses["tools"]] == [t.function_name for t in _agent().tools]
         assert cfg["delegation"]["acknowledgement_delay_ms"] == 100
-
-    def test_optional_params_come_from_the_agent_tools(self, tmp_path):
-        assert _make_server(tmp_path)._optional_params == optional_param_names(_agent())
 
     def test_recording_sample_rate_is_live_rate(self, tmp_path):
         assert _make_server(tmp_path)._audio_sample_rate == 24000
@@ -701,6 +592,27 @@ class TestEmit:
 
 @pytest.mark.asyncio
 class TestLiveEvents:
+    async def test_backend_deltas_and_sdk_placeholders_stay_out_of_the_event_log(self, tmp_path):
+        srv = _make_server(tmp_path)
+        srv.output_dir.mkdir(parents=True)
+        delta = SimpleNamespace(
+            type="response.event",
+            event={"type": "response.output_text.delta", "delta": "x"},
+            to_dict=lambda: {"type": "response.event", "event": {"type": "response.output_text.delta"}},
+        )
+
+        async def frames():
+            yield delta
+
+        conn = MagicMock()
+        conn.__aiter__ = lambda self: frames()
+        conn.send = AsyncMock()
+        srv._log_client_events(conn)
+        await conn.send({"type": "response.create", "event_id": omit})
+        await srv._process_live_events(conn, asyncio.Queue())
+        lines = [json.loads(line)["event"] for line in srv._event_log_path.read_text().splitlines()]
+        assert lines == [{"type": "response.create"}]
+
     async def test_output_audio_delta_updates_buffer_queue_and_latency(self, tmp_path):
         srv = _make_server(tmp_path)
         srv._metrics_log = MagicMock()
@@ -1122,42 +1034,46 @@ class TestDelegationLogging:
         await srv._handle_live_event(event, MagicMock(), asyncio.Queue())
         assert time.monotonic() - srv._delegation_started["d1"] < 1.0
 
-    async def test_backend_answer_is_logged_with_text_and_latency(self):
+    async def _finish_step(self, srv, text: str | None) -> None:
+        if text is not None:
+            await srv._on_response_event(_response_event({"type": "response.output_text.done", "text": text}), None)
+        inner = {"type": "response.completed", "response": {"status": "completed"}}
+        await srv._on_response_event(_response_event(inner), MagicMock())
+
+    async def test_step_end_logs_and_records_the_answer_and_latency(self):
         srv = _bare_server()
         srv._delegation_started["d1"] = time.monotonic() - 2.0
-        done = _response_event({"type": "response.output_text.done", "text": "I found your reservation."})
-        with patch("eva.assistant.openai_live_server.logger") as log:
-            await srv._on_response_event(done, MagicMock())
-        [msg] = [m for m in _info_messages(log) if "Backend answer" in m]
+        with patch("eva.assistant.delegation_server.logger") as log:
+            await self._finish_step(srv, "I found your reservation.")
+        [msg] = [m for m in _info_messages(log) if "step completed" in m]
         assert "d1" in msg and "I found your reservation." in msg and "2.0s" in msg
-        assert "d1" not in srv._delegation_started  # one answer per delegation: the start time is consumed
+        (step,) = _fw_records(srv, "delegation_response_done")
+        assert step["output_text"] == "I found your reservation." and 2.0 <= step["elapsed_s"] < 3.0
+        assert srv._backend_text == {}
 
-    async def test_backend_answer_without_a_recorded_start_is_still_logged(self):
+    async def test_step_without_a_recorded_start_is_still_logged(self):
         srv = _bare_server()
-        done = _response_event({"type": "response.output_text.done", "text": "Done."})
-        with patch("eva.assistant.openai_live_server.logger") as log:
-            await srv._on_response_event(done, MagicMock())
-        [msg] = [m for m in _info_messages(log) if "Backend answer" in m]
+        with patch("eva.assistant.delegation_server.logger") as log:
+            await self._finish_step(srv, "Done.")
+        [msg] = [m for m in _info_messages(log) if "step completed" in m]
         assert "Done." in msg and "since" not in msg
+        assert _fw_records(srv, "delegation_response_done")[0]["elapsed_s"] is None
 
-    async def test_long_backend_answer_is_truncated(self):
+    async def test_long_backend_answer_is_truncated_in_the_log(self):
         srv = _bare_server()
-        done = _response_event({"type": "response.output_text.done", "text": "x" * 1000})
-        with patch("eva.assistant.openai_live_server.logger") as log:
-            await srv._on_response_event(done, MagicMock())
-        [msg] = [m for m in _info_messages(log) if "Backend answer" in m]
+        with patch("eva.assistant.delegation_server.logger") as log:
+            await self._finish_step(srv, "x" * 1000)
+        [msg] = [m for m in _info_messages(log) if "step completed" in m]
         assert "x" * 300 in msg and "x" * 301 not in msg
 
-    async def test_response_completed_logs_status_and_token_usage(self):
+    async def test_failed_step_is_recorded_with_its_error(self):
         srv = _bare_server()
-        inner = {
-            "type": "response.completed",
-            "response": {"status": "completed", "usage": {"input_tokens": 1231, "output_tokens": 57}},
-        }
-        with patch("eva.assistant.openai_live_server.logger") as log:
-            await srv._on_response_event(_response_event(inner), MagicMock())
-        [msg] = [m for m in _info_messages(log) if "Backend response" in m]
-        assert "d1" in msg and "completed" in msg and "1231" in msg and "57" in msg
+        inner = {"type": "response.failed", "response": {"error": {"message": "server_error"}}}
+        conn, calls = _recording_conn()
+        await srv._on_response_event(_response_event(inner), conn)
+        (step,) = _fw_records(srv, "delegation_response_done")
+        assert step["status"] == "failed" and step["error"] == "server_error"
+        assert calls == [("create",)]  # retried
 
 
 @pytest.mark.asyncio

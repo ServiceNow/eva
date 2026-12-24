@@ -59,6 +59,7 @@ def _setup_run_dir(tmp_path: Path, record_ids: list[str]) -> Path:
         "role": "You are a test agent.",
         "instructions": "Help the user.",
         "tools": [{"id": "test_tool", "name": "test_tool", "description": "A test tool"}],
+        "tool_module_path": "eva.assistant.tools.airline_tools",
     }
     agent_config_path = tmp_path / "agent_config.yaml"
     with open(agent_config_path, "w") as f:
@@ -914,38 +915,27 @@ def test_assistant_gender_loaded_from_run_config(tmp_path, model, expected):
 
 
 @pytest.mark.parametrize("language", ["en", "ja"])
-def test_openai_live_judges_see_the_live_prompts(tmp_path, language):
-    from eva.assistant.openai_live_server import BACKCHANNEL_POLICIES
+def test_delegation_judges_see_the_same_text_for_every_provider(tmp_path, language):
     from eva.utils.culture import get_language_addendum
 
-    run_dir = _setup_run_dir(tmp_path, [])
-    live_dir = tmp_path / "gpt-live"
-    live_dir.mkdir()
-    (live_dir / "agent_config.yaml").write_text(
-        yaml.dump(
-            {"frontend_instructions": "FRONT {backchannel_policy}", "backend_instructions": "BACK"},
+    texts = []
+    for framework in ("openai_live", "muse_realtime_voice"):
+        run_dir = _setup_run_dir(tmp_path / framework, [])
+        config = json.loads((run_dir / "config.json").read_text())
+        model = {"s2s": "x", "backchanneling": "off"}
+        (run_dir / "config.json").write_text(
+            json.dumps({**config, "framework": framework, "language": language, "model": model})
         )
-    )
-    config = json.loads((run_dir / "config.json").read_text())
-    (run_dir / "config.json").write_text(
-        json.dumps(
-            {
-                **config,
-                "framework": "openai_live",
-                "language": language,
-                "model": {"s2s": "gpt-live-1", "backchanneling": "off"},
-            }
-        )
-    )
-    runner = MetricsRunner(run_dir=run_dir, dataset=[], metric_names=[])
-    instructions = runner._agent_config["instructions"]
-    assert "Help the user." not in instructions
-    assert f"FRONT {BACKCHANNEL_POLICIES['off']}" in instructions
-    assert "BACK" in instructions
+        runner = MetricsRunner(run_dir=run_dir, dataset=[], metric_names=[])
+        assert runner._uses_delegation
+        texts.append(runner._agent_config["instructions"])
+    assert texts[0] == texts[1]
+    instructions = texts[0]
+    assert instructions.startswith("Help the user.") and instructions.count("Help the user.") == 1
+    assert "## How this agent runs" in instructions and "Don't use backchannels." in instructions
     addendum = get_language_addendum(language)
     if addendum:
-        assert instructions.count(addendum) == 2  # appended to both the voice and the delegation prompt
-    assert runner._uses_live_prompts
+        assert instructions.count(addendum) == 1
 
 
 def test_non_live_runs_keep_agent_instructions_with_addendum(tmp_path):
@@ -956,16 +946,4 @@ def test_non_live_runs_keep_agent_instructions_with_addendum(tmp_path):
     (run_dir / "config.json").write_text(json.dumps({**config, "language": "ja"}))
     runner = MetricsRunner(run_dir=run_dir, dataset=[], metric_names=[])
     assert runner._agent_config["instructions"] == f"Help the user.\n\n{get_language_addendum('ja')}"
-    assert not runner._uses_live_prompts
-
-
-def test_muse_judges_see_the_voice_and_backend_instructions(tmp_path):
-    from eva.assistant.muse_realtime_voice_server import BACKEND_PREAMBLE
-
-    run_dir = _setup_run_dir(tmp_path, [])
-    config = json.loads((run_dir / "config.json").read_text())
-    (run_dir / "config.json").write_text(json.dumps({**config, "framework": "muse_realtime_voice"}))
-    runner = MetricsRunner(run_dir=run_dir, dataset=[], metric_names=[])
-    instructions = runner._agent_config["instructions"]
-    assert instructions.startswith("Both the voice model") and f'preamble: "{BACKEND_PREAMBLE}"' in instructions
-    assert instructions.endswith("\n\nHelp the user.") and instructions.count("Help the user.") == 1
+    assert not runner._uses_delegation

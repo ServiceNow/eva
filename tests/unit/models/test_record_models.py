@@ -1,7 +1,6 @@
 """Unit tests for record models."""
 
 from eva.models.record import (
-    AgentOverride,
     GroundTruth,
     ToolMock,
     ToolMockDatabase,
@@ -126,16 +125,3 @@ class TestGroundTruth:
         )
 
         assert gt.expected_scenario_db == {"booking": {"status": "confirmed"}}
-
-
-class TestAgentOverride:
-    def test_create_override(self):
-        """Test creating an AgentOverride."""
-        override = AgentOverride(
-            instructions="Custom instructions",
-            tools_enabled=["tool_a", "tool_b"],
-        )
-
-        assert override.instructions == "Custom instructions"
-        assert override.tools_enabled == ["tool_a", "tool_b"]
-        assert override.personality is None

@@ -223,9 +223,9 @@ class ModelConfig(BaseModel):
     backchanneling: Literal["off", "auto"] = Field(
         "auto",
         description=(
-            "Backchannel policy in the GPT-Live (openai_live) frontend prompt: 'off' tells the model not "
-            "to backchannel, 'auto' allows moderate backchannels. Note that backchannel control cannot be guaranteed. "
-            "Ignored by other pipelines."
+            "Backchannel policy in the voice model's prompt of delegation frameworks (openai_live, "
+            "muse_realtime_voice): 'off' tells the model not to backchannel, 'auto' allows moderate backchannels. "
+            "Note that backchannel control cannot be guaranteed. Ignored by other pipelines."
         ),
     )
 
