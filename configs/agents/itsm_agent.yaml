@@ -321,7 +321,7 @@ tools:
     required_parameters:
       - name: asset_tag
         type: string
-        description: "The asset tag, in the format AST followed by a dash, 3 uppercase letters, a dash, and 6 digits (e.g. AST-LPT-284719)."
+        description: "The asset tag, in the format AST followed by a dash, 3 uppercase letters, a dash, and 6 digits (e.g. AST-LPT-000000)."
 
   - id: get_employee_assets
     name: get_employee_assets
@@ -411,7 +411,7 @@ tools:
         description: "Urgency level inferred from the caller's business impact. low = workaround available, not time-sensitive; medium = degraded but functional; high = completely blocked, no workaround."
       - name: affected_system
         type: string
-        description: "The system or resource affected. For login or outage issues, use the system identifier (e.g. active_directory, sso_identity, email_exchange, vpn_gateway, erp_oracle, crm_platform, hr_portal, code_repository, ci_cd_pipeline, file_storage, print_service). For hardware issues, use the asset tag (e.g. AST-LPT-284719). For network issues, use vpn, wifi, or ethernet."
+        description: "The system or resource affected. For login or outage issues, use the system identifier (e.g. active_directory, sso_identity, email_exchange, vpn_gateway, erp_oracle, crm_platform, hr_portal, code_repository, ci_cd_pipeline, file_storage, print_service). For hardware issues, use the asset tag (e.g. AST-LPT-000000). For network issues, use vpn, wifi, or ethernet."
       - name: troubleshooting_completed
         type: boolean
         description: "Whether troubleshooting steps were attempted before creating the ticket. Must be true for login and network connectivity issues."
@@ -582,7 +582,7 @@ tools:
     optional_parameters:
       - name: current_asset_tag
         type: string
-        description: "The asset tag of the current device being replaced (e.g. AST-LPT-284719). Required for laptop replacements unless the device is lost or stolen, and for monitor bundles when justification is replacement. **Omit this field entirely** (do not include the key) when not applicable — do not pass null, an empty string, or 'N/A'."
+        description: "The asset tag of the current device being replaced (e.g. AST-LPT-000000). Required for laptop replacements unless the device is lost or stolen, and for monitor bundles when justification is replacement. **Omit this field entirely** (do not include the key) when not applicable — do not pass null, an empty string, or 'N/A'."
       - name: laptop_os
         type: string
         enum: [macos, windows]
@@ -610,7 +610,7 @@ tools:
         description: "The employee returning the device (e.g. EMP048271)."
       - name: asset_tag
         type: string
-        description: "The asset tag of the device to return (e.g. AST-LPT-284719)."
+        description: "The asset tag of the device to return (e.g. AST-LPT-000000)."
       - name: request_id
         type: string
         description: "The hardware request ID associated with the replacement (e.g. REQ-HW-048271)."
@@ -926,7 +926,7 @@ tools:
         type: array
         items:
           type: string
-        description: "Equipment that must be present in the room. Allowed values: projector, whiteboard, video_conferencing, display_screen, speakerphone. Only rooms with all listed items are returned. Optional — omit if the caller has no equipment requirements."
+        description: "Equipment that must be present in the room. Allowed values: projector, whiteboard, video_conferencing, display, speakerphone. Only rooms with all listed items are returned. Optional — omit if the caller has no equipment requirements."
 
   - id: submit_room_booking
     name: submit_room_booking
@@ -1233,7 +1233,7 @@ tools:
         description: "The employee reporting the incident (e.g. EMP048271)."
       - name: asset_tag
         type: string
-        description: "The asset tag of the affected device, which must be assigned to the caller (e.g. AST-LPT-284719)."
+        description: "The asset tag of the affected device, which must be assigned to the caller (e.g. AST-LPT-000000)."
       - name: incident_type
         type: string
         enum: [lost, stolen, suspected_compromise]
@@ -1249,7 +1249,7 @@ tools:
     required_parameters:
       - name: asset_tag
         type: string
-        description: "The asset tag of the device to wipe (e.g. AST-LPT-284719)."
+        description: "The asset tag of the device to wipe (e.g. AST-LPT-000000)."
       - name: security_case_id
         type: string
         description: "The security case ID to link the wipe to (e.g. SEC-048271)."
