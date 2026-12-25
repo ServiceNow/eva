@@ -44,7 +44,13 @@ export interface SystemStats {
   clean: Record<string, MetricBlock>;
   perturbation_delta: Record<string, Record<string, PerturbationBlock>>;
   metric_values?: Record<string, Record<string, MetricBlock>>;
+  /** Evaluated by an external organization and submitted to us (not run by the EVA team). */
+  third_party?: boolean;
 }
+
+export const THIRD_PARTY_LABEL = 'Third-Party Evaluated';
+export const THIRD_PARTY_NOTE =
+  'This evaluation was conducted by an external organization. The results were submitted to us and verified, but not independently reproduced by our team.';
 
 const stats = statsRaw as { systems: SystemStats[] };
 export const systems: SystemStats[] = stats.systems;

@@ -957,3 +957,15 @@ def test_non_live_runs_keep_agent_instructions_with_addendum(tmp_path):
     runner = MetricsRunner(run_dir=run_dir, dataset=[], metric_names=[])
     assert runner._agent_config["instructions"] == f"Help the user.\n\n{get_language_addendum('ja')}"
     assert not runner._uses_live_prompts
+
+
+def test_muse_judges_see_the_voice_and_backend_instructions(tmp_path):
+    from eva.assistant.muse_realtime_voice_server import BACKEND_PREAMBLE
+
+    run_dir = _setup_run_dir(tmp_path, [])
+    config = json.loads((run_dir / "config.json").read_text())
+    (run_dir / "config.json").write_text(json.dumps({**config, "framework": "muse_realtime_voice"}))
+    runner = MetricsRunner(run_dir=run_dir, dataset=[], metric_names=[])
+    instructions = runner._agent_config["instructions"]
+    assert instructions.startswith("Both the voice model") and f'preamble: "{BACKEND_PREAMBLE}"' in instructions
+    assert instructions.endswith("\n\nHelp the user.") and instructions.count("Help the user.") == 1

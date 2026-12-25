@@ -11,6 +11,7 @@ import { useThemeColors } from '../../styles/theme';
 
 export interface TableSystem extends GapSystem {
   tables: Record<string, Record<string, MetricBlock>>;
+  third_party?: boolean;
 }
 
 const DEFAULT_LANGUAGE = 'multilingual';
@@ -72,7 +73,7 @@ function systemsForLanguage(systems: TableSystem[], language: string): SystemSta
   return systems.flatMap(s => {
     const clean = s.tables[language];
     if (!clean) return [];
-    return [{ id: s.id, name: s.name, type: s.type, stt: '-', llm: s.name, tts: '-', clean, perturbation_delta: {} }];
+    return [{ id: s.id, name: s.name, type: s.type, stt: '-', llm: s.name, tts: '-', clean, perturbation_delta: {}, third_party: s.third_party }];
   });
 }
 

@@ -28,6 +28,12 @@ def test_cartesia_dispatch_returns_cartesia_class():
     assert _get_server_class("cartesia") is CartesiaAssistantServer
 
 
+def test_krisp_dispatch_returns_krisp_class():
+    from eva.assistant.krisp_server import KrispAssistantServer
+
+    assert _get_server_class("krisp") is KrispAssistantServer
+
+
 def test_openai_live_dispatch_returns_live_class():
     from eva.assistant.openai_live_server import OpenAILiveAssistantServer
 

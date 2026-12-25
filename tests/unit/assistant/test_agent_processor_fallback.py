@@ -565,3 +565,30 @@ async def test_audio_llm_fallback_forwards_partial_audio_with_hint():
     proc.audio_collector.get_buffered_audio.assert_called_once()
     # A response reached TTS (boundary pushed first, then the reply).
     assert proc.push_frame.await_count > 2
+
+
+async def test_observer_fires_nudge_with_real_audio_llm_processor():
+    """UserObserver must work with a real AudioLLMProcessor, not only a MagicMock.
+
+    The fallback reads/clears ``_pending_final_transcripts`` and ``_latest_interim_transcript`` on
+    the processor and calls ``clear_pending_fallback`` on shutdown. A MagicMock hides a missing
+    attribute, which previously raised AttributeError when the timer fired in the audio-LLM pipeline.
+    """
+    from eva.assistant.pipeline.audio_llm_processor import AudioLLMProcessor
+
+    proc = AudioLLMProcessor(
+        current_date_time="2026-01-01 00:00:00",
+        agent=MagicMock(),
+        tool_handler=MagicMock(),
+        audit_log=MagicMock(),
+        alm_client=MagicMock(),
+        audio_collector=MagicMock(),
+    )
+    proc.process_turn_fallback = AsyncMock()
+    obs = UserObserver(turn_end_fallback_time=FALLBACK_TIME, fallback_processor=proc)
+
+    await obs._on_fallback_fire(FALLBACK_TIME)
+
+    proc.process_turn_fallback.assert_awaited_once()
+    obs._fallback.shutdown()
+    proc.clear_pending_fallback()  # called by UserObserver during shutdown; must exist

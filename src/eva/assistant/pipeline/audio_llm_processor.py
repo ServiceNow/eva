@@ -228,8 +228,21 @@ class AudioLLMProcessor(FrameProcessor):
         # wiring); used here to cancel/reset on a real completed user turn.
         self.fallback_timer: TurnEndFallbackTimer | None = None
 
+        # UserObserver reads and clears these on the fallback processor when the timer fires
+        # (it handles BenchmarkAgentProcessor and this class alike). The audio-LLM pipeline has
+        # no STT, so they stay empty; the buffered audio is the real partial context.
+        self._pending_final_transcripts: list[str] = []
+        self._latest_interim_transcript = ""
+
         # Optional callback for transcript saving (set by pipecat_server.py)
         self.on_assistant_response: Awaitable | None = None
+
+    def clear_pending_fallback(self) -> None:
+        """No-op: audio-LLM keeps no armed-fallback state between the timer firing and the query.
+
+        UserObserver calls this on shutdown; BenchmarkAgentProcessor needs it because its
+        fallback waits on a native turn-stop, which audio-LLM does not use.
+        """
 
     @property
     def query_in_flight(self) -> bool:
