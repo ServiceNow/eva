@@ -1027,15 +1027,18 @@ class BenchmarkRunner:
             result = latency_stats([b.get(key) for b in barge_ins])
             return result.model_dump() if result else None
 
-        missed_words = [b["missed_words"] for b in barge_ins if b.get("missed_words") is not None]
         barge_in_summary = {
             "total_barge_ins": len(barge_ins),
             "records_with_barge_ins": records_with_barge_ins,
             "forced_barge_ins": sum(1 for b in barge_ins if b.get("forced")),
             "mean_p_interrupt": sum(b["p_interrupt"] for b in barge_ins) / len(barge_ins),
-            "mean_missed_words": sum(missed_words) / len(missed_words) if missed_words else None,
+            "missed_ms": stats("missed_ms"),
             "decision_ms": stats("decision_ms"),
             "gap_ms": stats("gap_ms"),
+            "first_text_ms": stats("first_text_ms"),
+            "text_done_ms": stats("text_done_ms"),
+            "first_chunk_ms": stats("first_chunk_ms"),
+            "first_audio_ms": stats("first_audio_ms"),
         }
         return barge_in_summary, back_channel_summary
 

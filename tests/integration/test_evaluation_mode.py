@@ -70,7 +70,12 @@ def mock_dataset():
 # The default (cascade) user simulator requires these keys.
 @patch.dict(
     os.environ,
-    {"ELEVENLABS_API_KEY": "test_key", "CARTESIA_API_KEY": "test_key", "OPENAI_API_KEY": "test_key"},
+    {
+        "ELEVENLABS_API_KEY": "test_key",
+        "CARTESIA_API_KEY": "test_key",
+        "OPENAI_API_KEY": "test_key",
+        "GOOGLE_API_KEY": "test_key",
+    },
     clear=True,
 )
 def eval_config(tmp_path):

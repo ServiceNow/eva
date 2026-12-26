@@ -9,10 +9,14 @@ import os
 import uuid
 from collections.abc import AsyncIterator
 from contextlib import suppress
+from typing import Any, Literal
 
 import httpx
 import websockets
-from websockets.protocol import State
+
+from eva.utils.logging import get_logger
+
+logger = get_logger(__name__)
 
 TTS_SAMPLE_RATE = 16000
 """Matches what BotToBotAudioBridge.output() expects."""
@@ -21,12 +25,17 @@ CARTESIA_SSE_URL = "https://api.cartesia.ai/tts/sse"
 CARTESIA_WS_URL = "wss://api.cartesia.ai/tts/websocket"
 CARTESIA_VERSION = "2025-11-04"
 
-STREAM_BUFFER_DELAY_MS = 500
-"""Cartesia's ``max_buffer_delay_ms`` for streamed text: the longest it holds text back waiting for a
-natural break before rendering. The 3000ms default would stall a barge-in's first words; lower risks
-choppier phrasing."""
+WS_OPEN_TIMEOUT_SECONDS = 6.0
+"""One handshake attempt; through a TLS-inspecting proxy a handshake alone took up to 1.6s."""
+WS_CONNECT_ATTEMPTS = 3
+WS_RETRY_DELAY_SECONDS = 0.5
+"""Between failed handshakes, and before reopening a dropped socket (so a socket closed as soon as it opens
+cannot spin)."""
+WS_PING_INTERVAL_SECONDS = 15.0
+"""Pings keep the idle socket open through proxies and NATs during long agent turns, and find a dead one."""
+WS_CLOSE_TIMEOUT_SECONDS = 2.0
 
-CALLER_SPEED = 1.2
+CALLER_SPEED = 1
 """Cartesia generation_config.speed for barge-ins (openers and replies); regular turns use the voice's
 default. People speed up when they cut in, and it shortens pre-rendered openers. Fixed for now; promote
 to config if it needs tuning."""
@@ -52,21 +61,9 @@ class CartesiaStreamingTTS:
             "Cartesia-Version": CARTESIA_VERSION,
         }
         self._client = httpx.AsyncClient(headers=self._headers, timeout=30.0, limits=KEEPALIVE)
-        self._ws: websockets.ClientConnection | None = None
-        self._ws_lock = asyncio.Lock()
-        """One streamed context at a time on the socket; barge-ins never overlap anyway."""
 
     def _body(self, text: str, voice_id: str, speed: float | None = None) -> dict:
-        body = {
-            "model_id": self.model,
-            "transcript": text,
-            "voice": {"mode": "id", "id": voice_id},
-            "language": self.language,
-            "output_format": {"container": "raw", "encoding": "pcm_s16le", "sample_rate": TTS_SAMPLE_RATE},
-        }
-        if speed is not None:
-            body["generation_config"] = {"speed": speed}
-        return body
+        return _request_body(self.model, self.language, text, voice_id, speed)
 
     async def stream(self, text: str, *, voice_id: str, speed: float | None = None) -> AsyncIterator[bytes]:
         """Yield sample-aligned PCM16 chunks so playout can start before the whole line is rendered."""
@@ -86,85 +83,8 @@ class CartesiaStreamingTTS:
                 if pcm:
                     yield pcm
 
-    async def stream_text(
-        self, text: AsyncIterator[str], *, voice_id: str, speed: float | None = None
-    ) -> AsyncIterator[bytes]:
-        """Render text while it is still being written, yielding PCM16 chunks as they are generated.
-
-        Each piece is sent the moment it arrives as a continuation of one Cartesia WebSocket context, so
-        Cartesia decides where to break and keeps prosody across pieces in any language; no client-side
-        splitting. Pieces are joined verbatim, so they must carry their own spacing (LLM deltas do).
-        Yields nothing when ``text`` is empty.
-        """
-        async with self._ws_lock:
-            ws = await self._socket()
-            context_id = uuid.uuid4().hex
-            out: asyncio.Queue[bytes | BaseException | None] = asyncio.Queue()
-            done = False
-
-            def request(transcript: str, more: bool) -> str:
-                body = self._body(transcript, voice_id, speed)
-                body.update(context_id=context_id, max_buffer_delay_ms=STREAM_BUFFER_DELAY_MS)
-                body["continue"] = more
-                return json.dumps(body)
-
-            async def send() -> None:
-                sent = False
-                async for piece in text:
-                    if piece:
-                        await ws.send(request(piece, True))
-                        sent = True
-                if not sent:
-                    out.put_nowait(None)
-                    return
-                await ws.send(request("", False))  # no more input: render what is buffered and finish
-
-            async def receive() -> None:
-                async for raw in ws:
-                    event = json.loads(raw)
-                    if event.get("context_id") != context_id:
-                        continue  # left over from a cancelled context
-                    if event.get("type") == "error":
-                        raise RuntimeError(f"Caller TTS failed: {event.get('message') or event}")
-                    if event.get("type") == "chunk" and event.get("data"):
-                        out.put_nowait(base64.b64decode(event["data"]))
-                    if event.get("done"):
-                        out.put_nowait(None)
-                        return
-                # Closed before ``done``: the reply was cut off, which must not pass for a finished line.
-                raise RuntimeError("Caller TTS socket closed before the line finished")
-
-            def relay_error(task: asyncio.Task) -> None:
-                if not task.cancelled() and task.exception() is not None:
-                    out.put_nowait(task.exception())
-
-            tasks = [asyncio.create_task(send()), asyncio.create_task(receive())]
-            for task in tasks:
-                task.add_done_callback(relay_error)
-            carry = b""
-            try:
-                while (item := await out.get()) is not None:
-                    if isinstance(item, BaseException):
-                        raise item
-                    pcm, carry = _align(carry + item)
-                    if pcm:
-                        yield pcm
-                done = True
-            finally:
-                for task in tasks:
-                    task.cancel()
-                if not done:
-                    # Stop rendering audio nobody will play; a broken socket is reopened on next use.
-                    with suppress(Exception):
-                        await ws.send(json.dumps({"context_id": context_id, "cancel": True}))
-
-    async def _socket(self) -> websockets.ClientConnection:
-        if self._ws is None or self._ws.state is not State.OPEN:
-            self._ws = await websockets.connect(CARTESIA_WS_URL, additional_headers=self._headers)
-        return self._ws
-
     async def warm_up(self, voice_id: str, *, connections: int = 1) -> None:
-        """Open ``connections`` pooled SSE connections and the streaming socket now.
+        """Open ``connections`` pooled SSE connections now.
 
         Done before the first turn, so no handshake lands on a caller turn.
         """
@@ -173,12 +93,202 @@ class CartesiaStreamingTTS:
             async for _ in self.stream("Okay.", voice_id=voice_id):
                 pass
 
-        await asyncio.gather(*(render() for _ in range(connections)), self._socket())
+        await asyncio.gather(*(render() for _ in range(connections)))
 
     async def close(self) -> None:
         await self._client.aclose()
+
+
+class CartesiaWebSocketTTS:
+    """Same contract as ``CartesiaStreamingTTS``, over one Cartesia WebSocket per call.
+
+    Each ``stream`` is its own context on the socket, so a barge-in's two segments (see ``segments``) render at
+    once without a second connection. The socket opens before the first turn (``warm_up``), is kept alive with
+    pings, and is reopened in the background as soon as it drops, so a handshake lands between lines rather than
+    on one. The SSE client opened a new connection whenever its pooled one had been dropped while idle, and a
+    handshake there took up to 1.6s.
+    """
+
+    def __init__(self, model: str, *, language: str = "en", api_key: str | None = None) -> None:
+        self.model = model
+        self.language = language.split("-")[0]
+        self._api_key = api_key or os.environ.get("CARTESIA_API_KEY", "")
+        self._ws: Any = None
+        """The open socket; None while (re)connecting or closed."""
+        self._connecting: asyncio.Task[Any] | None = None
+        self._reader: asyncio.Task[None] | None = None
+        self._contexts: dict[str, tuple[asyncio.Queue[Any], Any]] = {}
+        """Each context in flight: its event queue and the socket it was sent on."""
+        self._background: set[asyncio.Task[None]] = set()
+        self._closed = False
+
+    async def stream(self, text: str, *, voice_id: str, speed: float | None = None) -> AsyncIterator[bytes]:
+        """Yield sample-aligned PCM16 chunks of ``text`` as they are generated.
+
+        A socket that drops before any audio arrived is retried once on a new one; after audio, it fails the line.
+        """
+        body = _request_body(self.model, self.language, text, voice_id, speed)
+        for attempt in range(1, 3):
+            ws = await self._connection()
+            context_id = uuid.uuid4().hex
+            queue: asyncio.Queue[Any] = asyncio.Queue()
+            self._contexts[context_id] = (queue, ws)
+            yielded, finished, carry = False, False, b""
+            try:
+                try:
+                    await ws.send(json.dumps({**body, "context_id": context_id, "continue": False}))
+                except websockets.ConnectionClosed as exc:
+                    queue.put_nowait(exc)
+                while True:
+                    event = await queue.get()
+                    if isinstance(event, BaseException):
+                        if yielded or attempt == 2:
+                            raise RuntimeError(f"Caller TTS connection lost: {event!r}") from event
+                        logger.info(f"Caller TTS socket dropped before audio ({event!r}); retrying")
+                        break
+                    kind = event.get("type")
+                    if kind == "error":
+                        finished = True
+                        raise RuntimeError(f"Caller TTS failed: {event.get('message') or event}")
+                    if kind == "chunk" and event.get("data"):
+                        pcm, carry = _align(carry + base64.b64decode(event["data"]))
+                        if pcm:
+                            yielded = True
+                            yield pcm
+                    if kind == "done" or event.get("done"):
+                        finished = True
+                        return
+            finally:
+                self._contexts.pop(context_id, None)
+                if not finished and ws is self._ws:
+                    # The line was abandoned mid-render: stop whatever has not started generating.
+                    self._spawn(self._cancel(ws, context_id))
+
+    async def warm_up(self, voice_id: str, *, connections: int = 1) -> None:
+        """Open the socket and render ``connections`` requests on it at once, so the first line pays no handshake."""
+
+        async def render() -> None:
+            async for _ in self.stream("Okay.", voice_id=voice_id):
+                pass
+
+        await self._connection()
+        await asyncio.gather(*(render() for _ in range(connections)))
+
+    async def close(self) -> None:
+        self._closed = True
+        if self._connecting is not None:
+            self._connecting.cancel()
+        ws, self._ws = self._ws, None
+        if ws is not None:
+            with suppress(Exception):
+                await asyncio.wait_for(ws.close(), timeout=WS_CLOSE_TIMEOUT_SECONDS)
+        if self._reader is not None:
+            self._reader.cancel()
+            with suppress(asyncio.CancelledError, Exception):
+                await self._reader
+
+    async def _connection(self) -> Any:
+        """The open socket, waiting for a (re)connect in flight or starting one."""
+        if self._closed:
+            raise RuntimeError("Caller TTS is closed")
         if self._ws is not None:
-            await self._ws.close()
+            return self._ws
+        return await asyncio.shield(self._start_connecting())
+
+    def _start_connecting(self, delay: float = 0.0) -> asyncio.Task[Any]:
+        if self._connecting is None or self._connecting.done():
+            self._connecting = asyncio.create_task(self._connect(delay))
+            self._connecting.add_done_callback(_log_connect_failure)
+        return self._connecting
+
+    async def _connect(self, delay: float) -> Any:
+        if delay:
+            await asyncio.sleep(delay)
+        for attempt in range(1, WS_CONNECT_ATTEMPTS + 1):
+            try:
+                # The API reference names cartesia_version without saying where it goes: sent as both, as the
+                # SSE client sends the header and the Cartesia SDKs send the query parameter.
+                ws = await websockets.connect(
+                    f"{CARTESIA_WS_URL}?cartesia_version={CARTESIA_VERSION}",
+                    additional_headers={"X-API-Key": self._api_key, "Cartesia-Version": CARTESIA_VERSION},
+                    open_timeout=WS_OPEN_TIMEOUT_SECONDS,
+                    ping_interval=WS_PING_INTERVAL_SECONDS,
+                )
+                break
+            except (TimeoutError, OSError, websockets.InvalidHandshake) as exc:
+                if attempt == WS_CONNECT_ATTEMPTS or self._closed:
+                    raise
+                logger.warning(f"Caller TTS socket failed to open ({exc!r}); retrying")
+                await asyncio.sleep(WS_RETRY_DELAY_SECONDS)
+        if self._closed:
+            with suppress(Exception):
+                await ws.close()
+            raise RuntimeError("Caller TTS is closed")
+        self._ws = ws
+        self._reader = asyncio.create_task(self._read(ws))
+        return ws
+
+    async def _read(self, ws: Any) -> None:
+        """Route every message to its context; when the socket drops, fail its contexts and reopen it."""
+        reason: BaseException = ConnectionError("Caller TTS socket closed")
+        try:
+            async for raw in ws:
+                event = json.loads(raw)
+                entry = self._contexts.get(event.get("context_id", ""))
+                if entry is not None:
+                    entry[0].put_nowait(event)
+                elif event.get("type") == "error":
+                    logger.warning(f"Caller TTS error outside a context: {event}")
+        except Exception as exc:
+            reason = exc
+        finally:
+            if self._ws is ws:
+                self._ws = None
+            for queue, context_ws in list(self._contexts.values()):
+                if context_ws is ws:
+                    queue.put_nowait(reason)
+            if not self._closed:
+                logger.info(f"Caller TTS socket dropped ({reason!r}); reopening")
+                self._start_connecting(delay=WS_RETRY_DELAY_SECONDS)
+
+    async def _cancel(self, ws: Any, context_id: str) -> None:
+        with suppress(Exception):
+            await ws.send(json.dumps({"context_id": context_id, "cancel": True}))
+
+    def _spawn(self, coroutine: Any) -> None:
+        """Run a fire-and-forget send, holding a reference so the task is not collected mid-send."""
+        task = asyncio.create_task(coroutine)
+        self._background.add(task)
+        task.add_done_callback(self._background.discard)
+
+
+CallerTTS = CartesiaStreamingTTS | CartesiaWebSocketTTS
+
+
+def create_caller_tts(transport: Literal["websocket", "sse"], model: str, *, language: str = "en") -> CallerTTS:
+    if transport == "sse":
+        return CartesiaStreamingTTS(model, language=language)
+    return CartesiaWebSocketTTS(model, language=language)
+
+
+def _request_body(model: str, language: str, text: str, voice_id: str, speed: float | None) -> dict[str, Any]:
+    """A Cartesia generation request, the same for SSE and WebSocket (which adds its context fields)."""
+    body: dict[str, Any] = {
+        "model_id": model,
+        "transcript": text,
+        "voice": {"mode": "id", "id": voice_id},
+        "language": language,
+        "output_format": {"container": "raw", "encoding": "pcm_s16le", "sample_rate": TTS_SAMPLE_RATE},
+    }
+    if speed is not None:
+        body["generation_config"] = {"speed": speed}
+    return body
+
+
+def _log_connect_failure(task: asyncio.Task[Any]) -> None:
+    """A background reopen that fails is logged here; the next ``stream`` tries again and raises."""
+    if not task.cancelled() and task.exception() is not None:
+        logger.warning(f"Caller TTS socket could not be opened: {task.exception()!r}")
 
 
 def _align(data: bytes) -> tuple[bytes, bytes]:

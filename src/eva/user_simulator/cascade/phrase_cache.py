@@ -13,8 +13,8 @@ try:
 except ImportError:  # Python 3.13+
     import audioop_lts as audioop
 
-from eva.user_simulator.cascade.barge_in import trim_silence
-from eva.user_simulator.cascade.tts import TTS_SAMPLE_RATE, CartesiaStreamingTTS
+from eva.user_simulator.cascade.barge_in import pcm_ms, trim_silence
+from eva.user_simulator.cascade.tts import TTS_SAMPLE_RATE, CallerTTS
 
 SOUND_BANK_DIR = Path(__file__).resolve().parents[4] / "data" / "sound_bank"
 """``<sound_name>/phrases.json`` (phrases by language code, rendered with the caller's own voice) and/or
@@ -24,6 +24,16 @@ PHRASES_FILE = "phrases.json"
 DEFAULT_LANGUAGE = "en"
 """Whose phrases a sound uses for a language its phrases.json does not have."""
 OPENER_SOUND = "barge_in_opener"
+FIT_TOLERANCE_MS = 150.0
+"""Slack below the length ``pick_for`` asks for: an opener this much short still covers the reply (the gap it
+leaves is about the natural pause the target already allows for)."""
+
+_RenderKey = tuple[str, str, str, float | None, str]
+"""(TTS model, language, voice, speed, phrase): everything that changes a rendered phrase's audio."""
+_rendered: dict[_RenderKey, tuple[asyncio.AbstractEventLoop, asyncio.Task[bytes]]] = {}
+"""Phrases rendered (or being rendered) in this process, shared by every call: the same few phrases in the same
+voices otherwise went to Cartesia ~10 at a time per call start, and calls starting together took up to 36s to
+connect. Kept per event loop, since a task cannot be awaited from another."""
 """The sound-bank entry holding barge-in openers. It plays only as the start of a barge-in and is never
 rolled for, so it is not a name for the ``back_channel`` list."""
 
@@ -69,14 +79,43 @@ class PhraseCache:
     def __bool__(self) -> bool:
         return bool(self.entries)
 
-    async def render(self, tts: CartesiaStreamingTTS, voice_id: str, *, speed: float | None = None) -> None:
-        async def render_one(phrase: str) -> tuple[str, bytes]:
+    async def render(self, tts: CallerTTS, voice_id: str, *, speed: float | None = None) -> None:
+        """Render the text phrases in ``voice_id``, reusing any this process has already rendered (see ``_rendered``)."""
+
+        async def synthesize(phrase: str) -> bytes:
             # Trimmed, so every millisecond of playout is speech and the gap is not padded.
             pcm = b"".join([chunk async for chunk in tts.stream(phrase, voice_id=voice_id, speed=speed)])
-            return phrase, trim_silence(pcm)
+            return trim_silence(pcm)
+
+        async def render_one(phrase: str) -> tuple[str, bytes]:
+            loop = asyncio.get_running_loop()
+            key = (tts.model, tts.language, voice_id, speed, phrase)
+            cached = _rendered.get(key)
+            if cached is None or cached[0] is not loop:
+                cached = (loop, asyncio.create_task(synthesize(phrase)))
+                _rendered[key] = cached
+            try:
+                # Shielded: one call giving up on its start must not cancel the render other calls wait on.
+                return phrase, await asyncio.shield(cached[1])
+            except Exception:
+                if _rendered.get(key) is cached:
+                    del _rendered[key]  # a failed render is retried by the next call, not served to it
+                raise
 
         rendered = await asyncio.gather(*(render_one(phrase) for phrase in self.phrases))
         self.entries = [*rendered, *((clip.stem, load_wav_pcm(clip)) for clip in self.clips)]
 
     def pick(self) -> tuple[str, bytes]:
         return random.choice(self.entries)
+
+    def pick_for(self, target_ms: float) -> tuple[str, bytes]:
+        """A random entry at least ``target_ms`` long (less ``FIT_TOLERANCE_MS``), else the longest.
+
+        Used for openers, whose length is the cover a barge-in's reply has to start behind. A longer opener than
+        needed costs nothing (the reply waits behind it, at the minimum gap), so every opener that covers the
+        reply stays in the draw; only a slow reply narrows it to the longest.
+        """
+        covering = [entry for entry in self.entries if pcm_ms(len(entry[1])) >= target_ms - FIT_TOLERANCE_MS]
+        if covering:
+            return random.choice(covering)
+        return max(self.entries, key=lambda entry: len(entry[1]))

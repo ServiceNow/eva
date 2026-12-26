@@ -1,4 +1,9 @@
-"""Cascade (streaming STT -> LLM -> TTS) implementation of the EVA simulated caller."""
+"""Cascade (STT -> LLM -> TTS) implementation of the EVA simulated caller.
+
+The STT's final transcripts build the caller's turn history. While the agent speaks, barge-in
+decisions and barge-in replies hear the agent's line as audio, so they never wait on or read a
+partial transcript.
+"""
 
 from __future__ import annotations
 
@@ -6,7 +11,6 @@ import asyncio
 import json
 import random
 import re
-from collections.abc import AsyncIterator
 from contextlib import aclosing, suppress
 from dataclasses import dataclass
 from pathlib import Path
@@ -17,12 +21,14 @@ from eva.models.config import PERSONA_GENDER, CascadeSimulatorConfig, Perturbati
 from eva.models.results import BackChannel
 from eva.user_simulator.audio_bridge import BotToBotAudioBridge
 from eva.user_simulator.base import AbstractUserSimulator
-from eva.user_simulator.cascade.barge_in import BargeIn, pcm_ms
+from eva.user_simulator.cascade.barge_in import REPLY_READY, BargeIn, pcm_ms
 from eva.user_simulator.cascade.interruptor import DecisionsInterruptor
+from eva.user_simulator.cascade.line_audio import LineAudio, mulaw_wav
 from eva.user_simulator.cascade.phrase_cache import OPENER_SOUND, PhraseCache
-from eva.user_simulator.cascade.stt import create_caller_stt
-from eva.user_simulator.cascade.tts import CALLER_SPEED, TTS_SAMPLE_RATE, CartesiaStreamingTTS
-from eva.utils import router
+from eva.user_simulator.cascade.realtime_reply import RealtimeReplier, TurnSession
+from eva.user_simulator.cascade.segments import first_segment
+from eva.user_simulator.cascade.stt import INPUT_SAMPLE_RATE, create_caller_stt
+from eva.user_simulator.cascade.tts import CALLER_SPEED, TTS_SAMPLE_RATE, create_caller_tts
 from eva.utils.logging import get_logger
 from eva.utils.prompt_manager import get_prompt_manager
 
@@ -33,8 +39,8 @@ TURN_SETTLE_SECONDS = 1.0
 TRANSCRIPT_WAIT_SECONDS = 10.0
 """How long after a commit to wait for the final transcript before failing the call.
 
-Only regular turns wait on the final (barge-ins take the partial), and a late final just delays the
-caller's reply, so this is a guard against a final that never arrives, not a latency budget. It is
+A late final just delays the caller's reply (or, for a barge-in, the interrupted line reaching
+history), so this is a guard against a final that never arrives, not a latency budget. It is
 generous so a slow STT final or an event-loop stall under concurrency does not fail the call.
 Finals usually arrive within a few hundred ms; only a stalled final costs this wait."""
 INACTIVITY_TIMEOUT_SECONDS = 120.0
@@ -42,6 +48,14 @@ INACTIVITY_TIMEOUT_SECONDS = 120.0
 PLAYBACK_DRAIN_SECONDS = 15.0
 FINAL_FLUSH_SECONDS = 4.0
 POLL_SECONDS = 0.05
+
+STT_INPUT_FILE = "audio_caller_stt_input.wav"
+"""Diagnostics: exactly what the caller STT was sent (8kHz mu-law), with ``stt_commit`` / ``stt_final`` events
+placing each commit and final in it."""
+
+MIN_SPEECH_SECONDS = 0.1
+"""Speech-level agent audio (see ``LineAudio.speech_seconds``) shorter than any word. An untranscribed line with
+less than this said nothing audible, so the caller keeps listening instead of asking for a repeat."""
 
 MAX_UNTRANSCRIBED_IN_A_ROW = 2
 """Agent lines in a row the caller could not transcribe before the call fails: one is a bad line,
@@ -53,15 +67,20 @@ INAUDIBLE_NOTE = f"""The agent just said something you could not make out ({INAU
 Ask them briefly to repeat it, the way a caller on a bad line would."""
 
 ASSISTANT_AUDIO_TICK_S = 0.02
-"""Bridge input tick: the agent's audio reaches the STT this often, as it arrives, not in 250ms batches."""
+"""Bridge input tick: the agent's audio reaches the STT and the line audio this often, as it arrives, not in
+250ms batches, so a barge-in hears the line up to the moment it fires."""
 
-TTS_WARM_CONNECTIONS = 1
-"""Pooled SSE connections opened before the first turn: one per whole-line TTS request that can render
-at once. Barge-ins stream over the TTS's own socket, which ``warm_up`` opens too."""
+TTS_WARM_CONNECTIONS = 2
+"""Pooled SSE connections opened before the first turn: one per TTS request that can render at once, which
+is two for a barge-in (its first segment and the rest)."""
 
-DECISION_WARM_CONNECTIONS = 2
-"""Pooled decision connections opened before the first turn: consecutive transcript updates'
-decisions can overlap."""
+DECISION_WARM_CONNECTIONS = 1
+"""Pooled decision connections opened before the first turn: one, since a call has one decision in flight."""
+
+DECISION_AUDIO_SECONDS = 60.0
+"""Most recent part of the agent's line a decision hears. Decision latency grows with the audio (8kHz
+mu-law: median ~0.5s for 30s, ~0.8s for 60s, ~1.2s for 90s), and a slow decision does not fire
+(interruption_max_decision_ms); the barge-in reply still hears the whole line."""
 
 SOUND_PLAY_MARGIN_SECONDS = 0.5
 """Slack past a sound's own length before giving up on it: one that never finishes means the send
@@ -71,7 +90,7 @@ SOUND_MIN_PROBABILITY = 0.2
 SOUND_MAX_PROBABILITY = 0.5
 """Where a sound's chance stops climbing."""
 
-BARGE_IN_NOTE = """The agent is still speaking and their last line above is cut off where you stopped \
+BARGE_IN_NOTE = """The agent is still speaking: the audio above is their line so far, cut off where you stopped \
 listening. You are cutting them off now, and you have ALREADY said "{opener}" out loud. Write only \
 the words that come right after it, picking up mid-sentence. Do not repeat "{opener}" or say anything \
 like it: no apology, no "wait", and no other interjection or filler to get their attention, in any \
@@ -79,12 +98,8 @@ language. Start directly with what you need to say in the language of the conver
 
 You are still the caller, never the agent: say only what the caller needs to correct or ask, in a sentence \
 or two. Do not finish, repeat or summarize the agent's cut-off line (their code, number, list or \
-sentence), and do not take over the agent's job of explaining, summarizing or confirming.
-
-You heard the agent over a phone line and may have misheard a name, code or number. Do not accuse them \
-of getting it wrong if there is no indication that they did (e.g. a failed lookup); say what you expected instead and ask them to check (for example: "I might have \
-misheard" or equivalent in the conversation language). This still comes after "{opener}": do not begin with an apology or \
-interjection."""
+sentence), and do not take over the agent's job of explaining, summarizing or confirming. Reply with \
+the words to say only, as plain text."""
 
 
 @dataclass
@@ -93,8 +108,8 @@ class Sound:
 
     name: str
     cache: PhraseCache
-    updates: int = 0
-    """Transcript updates heard since it last played (or since the call began)."""
+    heard_seconds: float = 0.0
+    """Seconds of agent speech heard since it last played (or since the call began)."""
 
 
 _FENCE = re.compile(r"^```[a-z]*\s*|\s*```$", re.MULTILINE)
@@ -204,12 +219,26 @@ class CascadeUserSimulator(AbstractUserSimulator):
         self._stt = create_caller_stt(
             simulator_config.stt, simulator_config.stt_model, language=language, domain=agent_id.removeprefix("agent_")
         )
-        self._tts = CartesiaStreamingTTS(simulator_config.tts_model, language=language)
+        self._tts = create_caller_tts(simulator_config.tts_transport, simulator_config.tts_model, language=language)
         self._llm = LiteLLMClient(model=simulator_config.model)
-        self._barge_in_llm = LiteLLMClient(model=simulator_config.barge_in_model or simulator_config.model)
+        self._replier = (
+            RealtimeReplier(
+                simulator_config.barge_in_model,
+                self._messages,
+                lambda: not self._turn_active and self._barge_in_possible(),
+            )
+            if simulator_config.interruptions
+            else None
+        )
+        """Writes barge-in replies from a Realtime session that hears each agent line as it is spoken."""
         # None is a commit marker: commit the STT segment once the audio queued ahead of it is sent.
         self._assistant_audio_queue: asyncio.Queue[bytes | None] = asyncio.Queue()
         self._commit_after_next_chunk = False
+        self._line_audio = LineAudio()
+        """The agent's line since the caller last spoke, which decisions and barge-in replies hear."""
+        self._hearing_line = False
+        """A barge-in is waiting on the interrupted line's final; no pause commit may close another segment
+        meanwhile, or its text would be taken with the interrupted line."""
         self._history: list[dict[str, str]] = []
         self._system_prompt: str | None = None
         self._kept_listening = 0
@@ -218,6 +247,8 @@ class CascadeUserSimulator(AbstractUserSimulator):
         )
         gender = self.caller_gender
         self._opener_phrases = PhraseCache.from_bank(OPENER_SOUND, language, gender)
+        self._reply_ready = REPLY_READY
+        """Expected opener start -> reply's first audio, learned from the process's recent barge-ins."""
         self._sounds = [
             Sound(name, PhraseCache.from_bank(name, language, gender))
             for name in dict.fromkeys(simulator_config.back_channel)
@@ -226,17 +257,19 @@ class CascadeUserSimulator(AbstractUserSimulator):
         """A sound is playing or about to: no other plays over it."""
         self._hung_up = False
         """The caller called end_call: it never speaks, decides or barges in again."""
-        self._barge_in_warm_up: asyncio.Task | None = None
         self._turn_active = False
         """A caller turn (regular or barge-in) is being generated or spoken; no new barge-in starts."""
         self._barge_in_count = 0
         """Barge-ins so far; a decision requested before the latest one is stale and never fires."""
-        self._barge_in_warm_up_turn: int | None = None
-        """The agent turn the barge-in LLM was last warmed for (see ``_warm_up_barge_in_llm``)."""
         self._tails_recorded = 0
         """Talked-over tails of interrupted agent lines recorded so far (see ``_record_talked_over_tail``)."""
         self._caller_turns = 0
         """Caller replies so far (regular or barge-in): each one ends an agent turn."""
+        self._agent_talked_over = False
+        """Agent audio arrived while a caller utterance (not a sound) was playing; reset as that utterance ends."""
+        self._stt_input = bytearray()
+        """Every chunk sent to the caller STT, in order (8kHz mu-law), saved as ``STT_INPUT_FILE`` for replay."""
+        self._stt.on_final = self._log_stt_final
 
     @property
     def caller_gender(self) -> str:
@@ -282,13 +315,19 @@ class CascadeUserSimulator(AbstractUserSimulator):
         )
         tasks: list[asyncio.Task] = []
         try:
-            await self._stt.start()
             await self._tts.warm_up(self.caller_voice, connections=TTS_WARM_CONNECTIONS)
             if self._interruptor is not None:
-                await self._interruptor.warm_up(self._decision_goal(), connections=DECISION_WARM_CONNECTIONS)
+                try:
+                    await self._interruptor.warm_up(self._decision_goal(), connections=DECISION_WARM_CONNECTIONS)
+                except Exception as exc:
+                    # Only a saved handshake: the first decision opens its own connection.
+                    logger.warning(f"Interruption decision warm-up failed: {exc!r}")
                 # At the barge-in speed: callers speed up when they cut in.
                 await self._opener_phrases.render(self._tts, self.caller_voice, speed=CALLER_SPEED)
             await asyncio.gather(*(sound.cache.render(self._tts, self.caller_voice) for sound in self._sounds))
+            # Opened last, just before the agent's audio starts: Scribe closes a session that gets no audio for
+            # a while, and the warm-ups above took up to 36s with several calls starting together.
+            await self._stt.start()
             await self._audio_interface.start_async()
             self._audio_interface.start(self._on_assistant_audio)
             self.event_logger.log_connection_state(
@@ -298,9 +337,10 @@ class CascadeUserSimulator(AbstractUserSimulator):
                     "caller_provider": self.provider,
                     "caller_stt": f"{self.simulator_config.stt}/{self.simulator_config.stt_model}",
                     "caller_llm": self.simulator_config.model,
-                    "caller_barge_in_llm": self.simulator_config.barge_in_model or self.simulator_config.model,
+                    "caller_barge_in_llm": self.simulator_config.barge_in_model,
                     "caller_interruption_model": self.simulator_config.interruption_model,
                     "caller_tts": f"{self.simulator_config.tts}/{self.simulator_config.tts_model}",
+                    "caller_tts_transport": self.simulator_config.tts_transport,
                     "caller_voice": self.caller_voice,
                 },
             )
@@ -328,8 +368,6 @@ class CascadeUserSimulator(AbstractUserSimulator):
             self.signal_conversation_ending("error")
             raise
         finally:
-            if self._barge_in_warm_up is not None:
-                tasks.append(self._barge_in_warm_up)
             for task in tasks:
                 task.cancel()
                 with suppress(asyncio.CancelledError, Exception):
@@ -338,8 +376,11 @@ class CascadeUserSimulator(AbstractUserSimulator):
             await self._tts.close()
             if self._interruptor is not None:
                 await self._interruptor.close()
+            if self._replier is not None:
+                await self._replier.close()
             await self._audio_interface.stop_async()
             self._save_clean_user_audio(TTS_SAMPLE_RATE)
+            self._save_stt_input()
 
     async def _wait_for_conversation_end(self) -> None:
         try:
@@ -355,6 +396,27 @@ class CascadeUserSimulator(AbstractUserSimulator):
             if self._commit_after_next_chunk:
                 self._commit_after_next_chunk = False
                 self._assistant_audio_queue.put_nowait(None)
+
+    def _stt_input_ms(self) -> float:
+        """Position in the STT input recording: how much audio the STT has been sent."""
+        return len(self._stt_input) / INPUT_SAMPLE_RATE * 1000.0
+
+    def _log_stt_final(self, text: str, pending_commits: int) -> None:
+        """Each final the STT returns, where it landed in the input, and how many commits were owed one then."""
+        self.event_logger.log_event(
+            "stt_final", {"text": text, "pending_commits": pending_commits, "input_ms": self._stt_input_ms()}
+        )
+
+    def _save_stt_input(self) -> None:
+        """Save what the caller STT was sent, so a lost transcript can be replayed with its commits (``stt_commit``)."""
+        try:
+            (self.output_dir / STT_INPUT_FILE).write_bytes(mulaw_wav(bytes(self._stt_input)))
+        except Exception as exc:
+            logger.warning(f"Could not save the caller STT input: {exc}")
+
+    def _caller_speaking(self) -> bool:
+        """A caller utterance (regular or barge-in) is playing; a back-channel sound is not one."""
+        return self._audio_interface.is_caller_playing() and not self._sound_playing
 
     def _request_commit(self) -> None:
         """Commit once the next bridge chunk is forwarded.
@@ -372,9 +434,17 @@ class CascadeUserSimulator(AbstractUserSimulator):
         while True:
             item = await self._assistant_audio_queue.get()
             if item is None:
+                self.event_logger.log_event("stt_commit", {"input_ms": self._stt_input_ms()})
                 await self._stt.commit()
             else:
+                self._stt_input += item
+                bridge = self._audio_interface
+                if bridge is not None and bridge.is_assistant_playing() and self._caller_speaking():
+                    self._agent_talked_over = True
+                # The STT first: turn history must never wait on the barge-in reply's session.
                 await self._stt.send(item)
+                if self._line_audio.append(item) and self._replier is not None:
+                    await self._replier.feed(item)
 
     async def _run_turns(self) -> None:
         """Reply once the assistant's turn has settled; end the call if it goes quiet for too long."""
@@ -385,10 +455,20 @@ class CascadeUserSimulator(AbstractUserSimulator):
         last_activity = loop.time()
         untranscribed = 0
         tails_recorded = self._tails_recorded
+        speaking = False
+        talked_over_starts: int | None = None
+        """The bridge's agent-start count when a caller utterance ended over agent speech that had stopped."""
 
         while not self._conversation_done.is_set():
             await asyncio.sleep(POLL_SECONDS)
             now = loop.time()
+            if speaking and not self._caller_speaking():
+                # Agent speech the caller talked over, after which the agent stopped, is owed no reply: the
+                # agent yielded and answers the caller next. Replying would talk over that answer too.
+                stopped = self._agent_talked_over and not bridge.is_assistant_playing()
+                talked_over_starts = bridge.assistant_audio_starts if stopped else None
+                self._agent_talked_over = False
+            speaking = self._caller_speaking()
             if self._tails_recorded != tails_recorded:
                 # A barge-in answered what the assistant had said; wait for it to speak again.
                 tails_recorded, assistant_spoke, committed_at, last_activity = self._tails_recorded, False, None, now
@@ -406,6 +486,8 @@ class CascadeUserSimulator(AbstractUserSimulator):
 
             # Commit each pause, so a mid-turn pause closes a segment and the rest accumulates.
             if committed_at is None:
+                if self._hearing_line:
+                    continue
                 self._request_commit()
                 committed_at = now
             # The caller starting to speak clears the bridge's end time, so a line the assistant finished
@@ -421,12 +503,27 @@ class CascadeUserSimulator(AbstractUserSimulator):
             self._turn_active = True
             try:
                 heard = await self._collect_heard_text(committed_at)
+                speech_seconds = self._line_audio.speech_seconds
+                self._end_line()
                 assistant_spoke = False
+                talked_over = talked_over_starts is not None and bridge.assistant_audio_starts == talked_over_starts
+                talked_over_starts = None
+                if talked_over:
+                    self._record_talked_over_speech(heard, speech_seconds)
+                    last_activity = loop.time()
+                    continue
+                if not heard and speech_seconds < MIN_SPEECH_SECONDS:
+                    # Nothing audible was said: some agents send short bursts of near-silent audio (gpt-live, as
+                    # a response starts or is cancelled), which the bridge counts as the agent speaking. A caller
+                    # does not ask for a repeat of a click or a breath, and nothing goes into history.
+                    self.event_logger.log_event("agent_non_speech_audio", {"speech_seconds": speech_seconds})
+                    last_activity = loop.time()
+                    continue
                 if heard:
                     untranscribed = 0
                 else:
                     # Staying silent would stall the call until the inactivity timeout; a caller asks again.
-                    self.event_logger.log_event("assistant_audio_untranscribed", {})
+                    self.event_logger.log_event("assistant_audio_untranscribed", {"speech_seconds": speech_seconds})
                     untranscribed += 1
                     if untranscribed >= MAX_UNTRANSCRIBED_IN_A_ROW:
                         raise RuntimeError(f"Caller could not transcribe {untranscribed} agent lines in a row")
@@ -443,6 +540,19 @@ class CascadeUserSimulator(AbstractUserSimulator):
                 self.event_logger.log_event("assistant_spoke_during_caller_turn", {})
                 assistant_spoke, committed_at = True, None
 
+    def _record_talked_over_speech(self, heard: str, speech_seconds: float) -> None:
+        """Agent speech the caller talked over and the agent then dropped: heard, but owed no reply.
+
+        It goes into history after the caller's utterance it overlapped, since the caller heard it. With no
+        words (the agent starting a reply and stopping a moment later) there is nothing to record, and the
+        caller does not ask for a repeat. ``speech_seconds`` is how much agent speech reached the caller's
+        input, which the STT was sent too: speech with no transcript means the transcript was lost.
+        """
+        self.event_logger.log_event("agent_talked_over", {"text": heard, "speech_seconds": speech_seconds})
+        if heard:
+            self._history.append({"role": "assistant", "content": heard})
+            self._on_assistant_speaks(heard)
+
     async def _collect_heard_text(self, committed_at: float) -> str:
         """Return what the assistant said; a final that never arrives fails the call."""
         remaining = TRANSCRIPT_WAIT_SECONDS - (asyncio.get_running_loop().time() - committed_at)
@@ -456,19 +566,18 @@ class CascadeUserSimulator(AbstractUserSimulator):
             raise RuntimeError(f"No final transcript within {TRANSCRIPT_WAIT_SECONDS}s of the commit") from None
         return self._stt.take()
 
-    async def _take_turn(self, heard: str | None, *, barge_in: BargeIn | None = None) -> bool:
-        """Generate and speak one caller turn. Returns True when the caller hangs up.
+    async def _take_turn(self, heard: str | None) -> bool:
+        """Generate and speak one regular caller turn. Returns True when the caller hangs up.
 
         ``heard`` is None when the agent spoke but nothing was transcribed: the caller asks them to repeat.
-        ``barge_in`` marks a barge-in: its opener is already playing, and the reply follows it.
         """
         self._turn_active = True
         try:
-            return await self._generate_turn(heard, barge_in)
+            return await self._generate_turn(heard)
         finally:
             self._turn_active = False
 
-    async def _generate_turn(self, heard: str | None, barge_in: BargeIn | None) -> bool:
+    async def _generate_turn(self, heard: str | None) -> bool:
         self._history.append({"role": "assistant", "content": heard or INAUDIBLE})
         if heard:
             self._on_assistant_speaks(heard)
@@ -476,29 +585,14 @@ class CascadeUserSimulator(AbstractUserSimulator):
         messages = self._messages()
         if not heard:
             messages.append({"role": "system", "content": INAUDIBLE_NOTE})
-        if barge_in is None:
-            message, stats, spoke = await self._speak(messages)
-        else:
-            messages.append({"role": "system", "content": BARGE_IN_NOTE.format(opener=barge_in.opener)})
-            message, stats, spoke = await self._speak_barge_in(messages, barge_in)
+        message, stats, spoke = await self._speak(messages)
         utterance, end_call = extract_turn(message)
         self._log_llm_response(messages, message, stats)
-        if barge_in is not None:
-            # The opener is part of what the caller said, so history keeps it too.
-            utterance, spoke = f"{barge_in.opener} {barge_in.content}".strip(), True
 
         if calls_tool(message, "keep_listening") and not end_call:
             self._kept_listening += 1
             return False
-        self._kept_listening = 0
-        self._caller_turns += 1
-        if utterance:
-            self._history.append({"role": "user", "content": utterance})
-            self._on_user_speaks(utterance)
-        if spoke:
-            # A trailing partial chunk is what lets the bridge detect the end of the utterance.
-            self._audio_interface.output(b"\x00\x00")
-            self._audio_interface.notify_user_utterance_complete()
+        self._finish_caller_turn(utterance, spoke)
 
         if end_call:
             self._hung_up = True
@@ -508,6 +602,18 @@ class CascadeUserSimulator(AbstractUserSimulator):
             self._on_conversation_end("goodbye")
             return True
         return False
+
+    def _finish_caller_turn(self, utterance: str, spoke: bool) -> None:
+        """Record a caller turn (regular or barge-in) that answered the agent's line."""
+        self._kept_listening = 0
+        self._caller_turns += 1
+        if utterance:
+            self._history.append({"role": "user", "content": utterance})
+            self._on_user_speaks(utterance)
+        if spoke:
+            # A trailing partial chunk is what lets the bridge detect the end of the utterance.
+            self._audio_interface.output(b"\x00\x00")
+            self._audio_interface.notify_user_utterance_complete()
 
     async def _speak(self, messages: list[dict[str, Any]]) -> tuple[Any, dict[str, Any], bool]:
         """Generate the whole caller line, then speak it in one TTS request with the audio streamed back.
@@ -540,38 +646,95 @@ class CascadeUserSimulator(AbstractUserSimulator):
         return message, stats, spoke
 
     async def _speak_barge_in(
-        self, messages: list[dict[str, Any]], barge_in: BargeIn
+        self, session: TurnSession, note: str, barge_in: BargeIn
     ) -> tuple[Any, dict[str, Any], bool]:
-        """Speak a barge-in reply as it streams: every LLM delta goes straight to one TTS context.
+        """Speak a barge-in reply as it streams, in two TTS requests: its first segment, then the rest.
 
-        Audio starts while the rest of the line is still being generated; Cartesia chooses where to
-        break, so nothing here depends on the language's punctuation or word boundaries. The reply's
-        leading silence is dropped as it arrives. No tools are offered: the opener is already out, so the
-        caller must say something (keep-listening or end_call would leave it hanging); hanging up waits
-        for a regular turn.
+        The reply is written by the line's Realtime session (text only) and spoken in the caller's Cartesia
+        voice, like every other caller line. The first segment (see ``first_segment``) is sent the moment it
+        is speakable, so its audio starts while the rest is still being written; the rest goes once the reply
+        is done, long before the first segment finishes playing. The two render concurrently and play in
+        order. The reply's leading silence is dropped as it arrives. No tools are offered: the opener is
+        already out, so the caller must say something; hanging up waits for a regular turn.
 
         Returns the assembled final message, its stats, and whether any audio was sent.
         """
         loop = asyncio.get_running_loop()
         message: Any = ""
         stats: dict[str, Any] = {}
+        started = loop.time()
+        segments: asyncio.Queue[asyncio.Queue[bytes | None] | None] = asyncio.Queue()
+        renders: list[asyncio.Task[None]] = []
 
-        async def text() -> AsyncIterator[str]:
-            nonlocal message, stats
-            async for kind, payload in self._barge_in_llm.complete_stream(messages=messages):
-                if kind == "final":
-                    message, stats = payload
-                else:
-                    yield payload
+        async def render(text: str, out: asyncio.Queue[bytes | None]) -> None:
+            try:
+                async for chunk in self._tts.stream(text, voice_id=self.caller_voice, speed=CALLER_SPEED):
+                    out.put_nowait(chunk)
+            finally:
+                out.put_nowait(None)
 
-        spoke = False
-        async with aclosing(self._tts.stream_text(text(), voice_id=self.caller_voice, speed=CALLER_SPEED)) as audio:
-            async for chunk in audio:
-                if chunk := barge_in.audible(chunk, loop.time()):
-                    self._audio_interface.output(chunk)
-                    spoke = True
+        def submit(text: str) -> None:
+            out: asyncio.Queue[bytes | None] = asyncio.Queue()
+            renders.append(asyncio.create_task(render(text, out)))
+            segments.put_nowait(out)
+
+        async def play() -> bool:
+            spoke = False
+            while (out := await segments.get()) is not None:
+                while (chunk := await out.get()) is not None:
+                    if chunk := barge_in.audible(chunk, loop.time()):
+                        self._audio_interface.output(chunk)
+                        spoke = True
+            return spoke
+
+        player = asyncio.create_task(play())
+        buffer, first_sent = "", False
+        try:
+            async with aclosing(session.reply(note)) as reply:
+                async for kind, payload in reply:
+                    if kind == "final":
+                        message, stats = payload
+                        barge_in.text_done_at = loop.time()
+                        continue
+                    if barge_in.text_at is None:
+                        barge_in.text_at = loop.time()
+                        self.event_logger.log_event(
+                            "barge_in_reply",
+                            {
+                                "first_text_ms": (loop.time() - started) * 1000.0,
+                                "fresh_session": session.fresh,
+                                "uncommitted_ms": session.uncommitted_ms,
+                            },
+                        )
+                    buffer += payload
+                    if not first_sent:
+                        segment, buffer = first_segment(buffer)
+                        if segment:
+                            submit(segment)
+                            first_sent = True
+            if rest := buffer.strip():
+                submit(rest)
+            segments.put_nowait(None)
+            spoke = await player
+            await asyncio.gather(*renders)  # surface a failed render
+        finally:
+            for task in [player, *renders]:
+                task.cancel()
         barge_in.content, _ = extract_turn(message)
         return message, stats, spoke
+
+    def _barge_in_possible(self) -> bool:
+        """Whether this agent turn could still be interrupted; Realtime sessions are opened only for such lines.
+
+        That is: interruptions on, past ``interruption_first_turn``, under ``interruption_max_per_call``, not hung up.
+        """
+        config = self.simulator_config
+        return (
+            config.interruptions
+            and not self._hung_up
+            and self._caller_turns >= config.interruption_first_turn
+            and (config.interruption_max_per_call is None or self._barge_in_count < config.interruption_max_per_call)
+        )
 
     def _can_interrupt(self) -> bool:
         """Barge in only on the agent's speech: not over the caller's own, a turn in progress, or a hang-up."""
@@ -584,97 +747,84 @@ class CascadeUserSimulator(AbstractUserSimulator):
         )
 
     async def _watch_for_interruptions(self) -> None:
-        """Ask for a decision on every transcript update while the agent speaks.
+        """Every ``interruption_poll_seconds`` while the agent speaks, ask for a decision on its line so far.
 
-        No decision is requested where no barge-in may fire: the first ``interruption_min_updates``
-        updates of each agent turn, agent turns before ``interruption_first_turn``, the
-        ``interruption_cooldown_updates`` updates after a barge-in, and once
+        Seconds count agent speech: polls where a barge-in could fire. No decision is requested where no
+        barge-in may fire: the first ``interruption_min_seconds`` of each agent turn, agent turns before
+        ``interruption_first_turn``, the ``interruption_cooldown_seconds`` after a barge-in, and once
         ``interruption_max_per_call`` barge-ins have fired. There (or with interruptions off) a sound
         may play instead; where a decision is requested, it plays only if the decision does not fire.
+
+        One decision is in flight at a time: a poll that lands while the last is still out requests none,
+        and the next poll after it returns sends the line as heard by then. Overlapping requests slowed each
+        other down (p50 0.7s with one in flight, 3.6s with three, 14s with eight), so most came back too
+        late to fire, and the load they put on the process stalled the other calls' sockets.
         """
         config = self.simulator_config
         goal = self._decision_goal()
+        poll = config.interruption_poll_seconds
         decisions: set[asyncio.Task] = set()
-        last_text = ""
-        turn, updates = self._caller_turns, 0
-        fired, since_barge_in = 0, 0
+        """Decision and sound tasks, cancelled when the watch ends."""
+        deciding: asyncio.Task | None = None
+        turn, heard = self._caller_turns, 0.0
+        fired, since_barge_in = 0, 0.0
         try:
             while not self._conversation_done.is_set():
-                await self._stt.updated.wait()
-                self._stt.updated.clear()
-                text = self._stt.heard_text()
-                if not text or text == last_text or not self._can_interrupt():
+                await self._wait_for_poll()
+                if not self._can_interrupt():
                     continue
-                last_text = text
                 for sound in self._sounds:
-                    sound.updates += 1
-                # TODO: updates are not a language- or provider-neutral unit (delta granularity differs between
-                # STT providers and scripts), so the update-based thresholds below shift with both.
+                    sound.heard_seconds += poll
                 if self._caller_turns != turn:
-                    turn, updates = self._caller_turns, 0
-                updates += 1
+                    turn, heard = self._caller_turns, 0.0
+                heard += poll
                 if self._barge_in_count != fired:
-                    fired, since_barge_in = self._barge_in_count, 0
-                since_barge_in += 1
+                    fired, since_barge_in = self._barge_in_count, 0.0
+                since_barge_in += poll
                 if not config.interruptions or (
-                    updates <= config.interruption_min_updates
+                    heard <= config.interruption_min_seconds
                     or turn < config.interruption_first_turn
-                    or (fired and since_barge_in <= config.interruption_cooldown_updates)
+                    or (fired and since_barge_in <= config.interruption_cooldown_seconds)
                     or (config.interruption_max_per_call is not None and fired >= config.interruption_max_per_call)
                 ):
                     if sound := self._due_sound():
-                        task = asyncio.create_task(self._play_sound(sound, text))
+                        task = asyncio.create_task(self._play_sound(sound))
                         decisions.add(task)
                         task.add_done_callback(decisions.discard)
                     continue
-                if self._barge_in_warm_up_turn != turn:  # once per turn, as its first decision is requested
-                    self._barge_in_warm_up_turn = turn
-                    self._warm_up_barge_in_llm()
-                barge_in = BargeIn(decision_ms=0.0, p_interrupt=0.0, forced=self._forces_interruption(turn, updates))
-                # Not awaited: the next update's decision must not queue behind this one.
-                task = asyncio.create_task(self._decide(goal, text, barge_in))
-                decisions.add(task)
-                task.add_done_callback(decisions.discard)
+                if deciding is not None and not deciding.done():
+                    continue
+                barge_in = BargeIn(decision_ms=0.0, p_interrupt=0.0, forced=self._forces_interruption(turn, heard))
+                line_wav = self._line_audio.wav(max_seconds=DECISION_AUDIO_SECONDS)
+                # Not awaited, so polls keep counting speech (and rolling sounds) while it is out.
+                deciding = asyncio.create_task(self._decide(goal, line_wav, self._line_audio.seconds, barge_in))
+                decisions.add(deciding)
+                deciding.add_done_callback(decisions.discard)
         finally:
             for task in decisions:
                 task.cancel()
 
-    def _warm_up_barge_in_llm(self) -> None:
-        """Once per agent turn, as barge-ins become possible: prime the barge-in model with one token.
+    async def _wait_for_poll(self) -> None:
+        await asyncio.sleep(self.simulator_config.interruption_poll_seconds)
 
-        Sent with the conversation so far, so it warms both the connection (a cold first request
-        measured ~2.4s to first text) and the provider's prompt cache for the reply's long prefix.
-        """
-        if self._barge_in_warm_up is not None and not self._barge_in_warm_up.done():
-            return
-
-        async def warm_up() -> None:
-            try:
-                # No tools, as the reply has none, so the cached prefix matches it.
-                request: dict[str, Any] = {"messages": self._messages(), "max_tokens": 1}
-                await router.get().acompletion(model=self._barge_in_llm.model, **request)
-            except Exception as exc:
-                logger.debug(f"Barge-in LLM warm-up failed: {exc}")
-
-        self._barge_in_warm_up = asyncio.create_task(warm_up())
-
-    def _forces_interruption(self, turn: int, updates: int) -> bool:
+    def _forces_interruption(self, turn: int, heard: float) -> bool:
         """Whether forced_interruption_every_turns overrides this decision.
 
-        ``turn`` is the 0-based agent turn, ``updates`` the transcript updates heard in it so far.
+        ``turn`` is the 0-based agent turn, ``heard`` the seconds of agent speech heard in it so far.
         """
         every = self.simulator_config.forced_interruption_every_turns
         return (
             self.simulator_config.interruptions
             and every is not None
             and (turn + 1) % every == 0
-            and updates >= self.simulator_config.forced_interruption_after_updates
+            and heard >= self.simulator_config.forced_interruption_after_seconds
         )
 
-    async def _decide(self, goal: str, heard: str, barge_in: BargeIn) -> None:
+    async def _decide(self, goal: str, line_wav: bytes, line_seconds: float, barge_in: BargeIn) -> None:
         """One decision; an ``interrupt`` fires if barging in is still allowed and nothing fired since.
 
-        ``barge_in`` carries whether the decision is forced, and times the barge-in if it fires.
+        It hears the agent's line so far (``line_wav``, ``line_seconds`` long). ``barge_in`` carries
+        whether the decision is forced, and times the barge-in if it fires.
         """
         loop = asyncio.get_running_loop()
         requested_at = self._barge_in_count
@@ -682,7 +832,7 @@ class CascadeUserSimulator(AbstractUserSimulator):
         if self._interruptor is None:
             return
         try:
-            choice, p_interrupt = await self._interruptor.decide(goal, list(self._history), heard)
+            choice, p_interrupt = await self._interruptor.decide(goal, list(self._history), line_wav)
         except Exception as exc:
             # TODO: surface failures (result.json / run summary); a run whose decisions all fail looks valid.
             logger.warning(f"Interruption decision failed: {exc}")
@@ -690,52 +840,58 @@ class CascadeUserSimulator(AbstractUserSimulator):
         decision_ms = (loop.time() - asked_at) * 1000.0
         max_decision = self.simulator_config.interruption_max_decision_ms
         too_slow = not barge_in.forced and max_decision is not None and decision_ms > max_decision
+        # An opener with no reply able to follow it fails the call: a turn whose Realtime session never opened
+        # (handshakes time out under load) would have to reconnect mid-barge-in. That turn is not interrupted.
+        reply_ready = self._replier is not None and self._replier.ready()
         fire = (
             (
                 barge_in.forced
                 or (choice == "interrupt" and p_interrupt >= self.simulator_config.interruption_min_probability)
             )
             and not too_slow
+            and reply_ready
             and self._can_interrupt()
             and self._barge_in_count == requested_at
         )
         self.event_logger.log_event(
             "interruption_decision",
             {
-                "heard": heard,
+                "line_seconds": line_seconds,
                 "choice": choice,
                 "p_interrupt": p_interrupt,
                 "decision_ms": decision_ms,
                 "forced": barge_in.forced,
                 "too_slow": too_slow,
+                "reply_ready": reply_ready,
                 "fired": fire,
             },
         )
         if fire:
             barge_in.decision_ms, barge_in.p_interrupt = decision_ms, p_interrupt
+            barge_in.missed_ms = max(0.0, self._line_audio.seconds - line_seconds) * 1000.0
             await self._interrupt(barge_in)
         elif sound := self._due_sound():
-            await self._play_sound(sound, heard)
+            await self._play_sound(sound)
 
     def _due_sound(self) -> Sound | None:
-        """The first sound whose roll succeeds, if one may play now; its updates start over.
+        """The first sound whose roll succeeds, if one may play now; its heard seconds start over.
 
-        Sounds play only where a barge-in could start, and one at a time. A sound's chance is its updates
-        since it last played over ``back_channel_ramp_updates``, capped at ``SOUND_MAX_PROBABILITY``, and it
-        cannot play below ``SOUND_MIN_PROBABILITY``. Earlier sounds in the list roll first.
+        Sounds play only where a barge-in could start, and one at a time. A sound's chance is its seconds of
+        agent speech since it last played over ``back_channel_ramp_seconds``, capped at ``SOUND_MAX_PROBABILITY``,
+        and it cannot play below ``SOUND_MIN_PROBABILITY``. Earlier sounds in the list roll first.
         """
         if self._sound_playing or not self._can_interrupt():
             return None
-        ramp = self.simulator_config.back_channel_ramp_updates
+        ramp = self.simulator_config.back_channel_ramp_seconds
         for sound in self._sounds:
-            probability = min(SOUND_MAX_PROBABILITY, sound.updates / ramp)
+            probability = min(SOUND_MAX_PROBABILITY, sound.heard_seconds / ramp)
             if sound.cache and probability >= SOUND_MIN_PROBABILITY and random.random() < probability:
-                sound.updates = 0
+                sound.heard_seconds = 0.0
                 self._sound_playing = True  # before any await, so no other roll plays over it
                 return sound
         return None
 
-    async def _play_sound(self, sound: Sound, heard: str) -> None:
+    async def _play_sound(self, sound: Sound) -> None:
         """Play a pre-rendered sound over the agent's line, and record where it landed.
 
         No reply is generated, and it is not a turn: it stays out of ``_history`` and the transcript, since
@@ -743,7 +899,7 @@ class CascadeUserSimulator(AbstractUserSimulator):
         sends it without any speech start/stop signal, so nothing marks it as the caller interrupting.
         """
         phrase, pcm = sound.cache.pick()
-        agent_turn = self._caller_turns
+        agent_turn, heard_seconds = self._caller_turns, self._line_audio.seconds
         try:
             started_at, ended_at = await asyncio.wait_for(
                 self._audio_interface.play_back_channel(pcm),
@@ -758,7 +914,7 @@ class CascadeUserSimulator(AbstractUserSimulator):
             sound=sound.name,
             phrase=phrase,
             agent_turn=agent_turn,
-            heard=heard,
+            heard_seconds=heard_seconds,
             timestamp_ms=int(started_at * 1000),
             duration_ms=(ended_at - started_at) * 1000.0,
         )
@@ -768,29 +924,49 @@ class CascadeUserSimulator(AbstractUserSimulator):
     async def _interrupt(self, barge_in: BargeIn) -> None:
         """Sequential barge-in: play an opener now, then generate and speak the reply behind it.
 
-        The agent may keep talking. A failure ends the call as an error, as a failed regular turn does.
+        The reply is written by the line's Realtime session, which has heard the line as it was spoken, so it
+        never waits on a transcript or an upload. The line's final transcript, requested now, reaches history
+        once it arrives. The agent may keep talking. A failure ends the call as an error, as a failed regular
+        turn does.
         """
         self._turn_active = True  # before any await, so a concurrent decision cannot fire too
         self._barge_in_count += 1
         bridge = self._audio_interface
+        loop = asyncio.get_running_loop()
         starts, caller_starts = bridge.assistant_audio_starts, bridge.user_audio_starts
-        phrase, pcm = self._opener_phrases.pick()
+        # The opener is the cover the reply starts behind: pick one about as long as the reply is expected to take.
+        barge_in.expected_first_audio_ms = self._reply_ready.expected_ms()
+        phrase, pcm = self._opener_phrases.pick_for(self._reply_ready.opener_target_ms())
         bridge.output(pcm)
-        barge_in.play_opener(phrase, pcm, asyncio.get_running_loop().time())
-        # Close the segment being heard, so its final does not repeat into the next turn.
+        barge_in.play_opener(phrase, pcm, loop.time())
+        # What the agent says from here on is talked over: the next line, not the interrupted one.
+        self._line_audio.clear()
+        session = self._replier.take_line() if self._replier is not None else None
+        # Close the segment being heard: its final is the interrupted line's text.
         self._request_commit()
-        barge_in.heard = self._stt.take(include_partial=True)
+        self._hearing_line = True
+        heard = asyncio.create_task(self._hear_interrupted_line(loop.time()))
         try:
-            await self._take_turn(barge_in.heard, barge_in=barge_in)
+            if session is None:
+                raise RuntimeError("No Realtime session heard the interrupted line")
+            await self._take_barge_in_turn(session, heard, barge_in)
+            if bridge.user_audio_starts == caller_starts + 1 and bridge.user_audio_started_at is not None:
+                barge_in.opener_on_wire(bridge.user_audio_started_at)  # the utterance the opener started
+            await self._record_talked_over_tail(starts)
         except Exception as exc:
+            heard.cancel()
             logger.error(f"Cascade caller barge-in failed: {exc}", exc_info=True)
             self.event_logger.log_error(f"Barge-in failed: {exc}")
             self._on_conversation_end("error")
             return
-        if bridge.user_audio_starts == caller_starts + 1 and bridge.user_audio_started_at is not None:
-            barge_in.opener_on_wire(bridge.user_audio_started_at)  # the utterance the opener started
-        self._record_talked_over_tail(starts)
+        finally:
+            self._hearing_line = False
+            self._turn_active = False
+            if self._replier is not None:
+                self._replier.close_later(session)
         latency = barge_in.record()
+        if latency.first_audio_ms is not None:
+            self._reply_ready.observe(latency.first_audio_ms)
         self.barge_ins.append(latency)
         self.event_logger.log_event("barge_in", latency.model_dump())
         # A barge-in that went quiet too long breaks realism, and a live call cannot redo it: rerun the record.
@@ -800,7 +976,39 @@ class CascadeUserSimulator(AbstractUserSimulator):
             self.event_logger.log_error(f"Barge-in gap {latency.gap_ms:.0f}ms exceeds {max_gap:.0f}ms")
             self._on_conversation_end("error")
 
-    def _record_talked_over_tail(self, starts: int) -> None:
+    def _end_line(self) -> None:
+        """The agent's line is in history as text: start the next line's audio, and its Realtime session, afresh."""
+        self._line_audio.clear()
+        if self._replier is not None:
+            self._replier.end_line()
+
+    async def _hear_interrupted_line(self, committed_at: float) -> str:
+        """The interrupted line's final transcript, logged as the agent's speech as soon as it arrives.
+
+        Logged then rather than after the reply, so the transcript lands on the agent turn it belongs to.
+        """
+        try:
+            heard = await self._collect_heard_text(committed_at)
+        finally:
+            self._hearing_line = False
+        if heard:
+            self._on_assistant_speaks(heard)
+        return heard
+
+    async def _take_barge_in_turn(self, session: TurnSession, heard: asyncio.Task[str], barge_in: BargeIn) -> None:
+        """Generate and speak a barge-in reply from the line's Realtime session (history as text, line as audio).
+
+        History gets the interrupted line once its final transcript (``heard``) arrives, then the barge-in.
+        """
+        note = BARGE_IN_NOTE.format(opener=barge_in.opener)
+        message, stats, _ = await self._speak_barge_in(session, note, barge_in)
+        self._log_llm_response([*self._messages(), {"role": "system", "content": note}], message, stats)
+        barge_in.heard = await heard
+        self._history.append({"role": "assistant", "content": barge_in.heard or INAUDIBLE})
+        # The opener is part of what the caller said, so history keeps it too.
+        self._finish_caller_turn(f"{barge_in.opener} {barge_in.content}".strip(), spoke=True)
+
+    async def _record_talked_over_tail(self, starts: int) -> None:
         """Record what the agent said over the barge-in, if that was only the rest of the interrupted line.
 
         It goes into history after the caller's barge-in, since the caller heard it, but gets no reply
@@ -813,7 +1021,8 @@ class CascadeUserSimulator(AbstractUserSimulator):
         if bridge.assistant_audio_starts != starts or bridge.is_assistant_playing():
             return
         self._request_commit()
-        tail = self._stt.take(include_partial=True)
+        tail = await self._collect_heard_text(asyncio.get_running_loop().time())
+        self._end_line()
         if tail:
             self._history.append({"role": "assistant", "content": tail})
         self._tails_recorded += 1
@@ -853,6 +1062,8 @@ class CascadeUserSimulator(AbstractUserSimulator):
                 "last_message": messages[-1]["content"] if len(messages) > 1 else None,
                 "latency": stats.get("latency"),
                 "prompt_tokens": stats.get("prompt_tokens"),
+                "cached_tokens": stats.get("cached_tokens"),
+                "cache_warm": stats.get("cache_warm"),
             },
         )
 

@@ -24,6 +24,7 @@ from collections.abc import Awaitable, Coroutine
 from dataclasses import dataclass
 from typing import Any
 
+from openai import AsyncOpenAI
 from pipecat.frames.frames import (
     EndFrame,
     ErrorFrame,
@@ -47,7 +48,8 @@ from eva.assistant.services.llm import LiteLLMClient
 from eva.metrics.registry import get_global_registry
 from eva.models.config import CascadeSimulatorConfig, PipelineType, RunConfig, get_model_alias_from_params
 from eva.orchestrator.validation_runner import LLM_METRICS
-from eva.user_simulator.cascade.interruptor import DecisionsInterruptor
+from eva.user_simulator.cascade.interruptor import WARM_UP_AUDIO, DecisionsInterruptor
+from eva.user_simulator.cascade.realtime_reply import session_config as realtime_session_config
 from eva.user_simulator.cascade.stt import create_caller_stt
 from eva.user_simulator.cascade.tts import CartesiaStreamingTTS
 from eva.utils.llm_client import LLMClient
@@ -176,15 +178,24 @@ async def _probe_user_sim_llm(sim: CascadeSimulatorConfig) -> tuple[bool, str]:
 
 
 async def _probe_user_sim_barge_in_llm(sim: CascadeSimulatorConfig) -> tuple[bool, str]:
-    client = LiteLLMClient(model=sim.barge_in_model)
-    await client.complete([{"role": "user", "content": "ping"}], max_retries=0)
-    return True, ""
+    """Configure a Realtime session as barge-in replies do (text out, mu-law in) and wait for it to be accepted."""
+    connection = await AsyncOpenAI().realtime.connect(model=sim.barge_in_model).enter()
+    try:
+        await connection.session.update(session=realtime_session_config("ping"))
+        async for event in connection:
+            if event.type == "session.updated":
+                return True, ""
+            if event.type == "error":
+                return False, event.error.message
+    finally:
+        await connection.close()
+    return False, "Realtime session closed before it was configured"
 
 
 async def _probe_user_sim_decisions(sim: CascadeSimulatorConfig) -> tuple[bool, str]:
     interruptor = DecisionsInterruptor(sim.interruption_model)
     try:
-        await interruptor.decide("Ping.", [], "Hello.")
+        await interruptor.decide("Ping.", [], WARM_UP_AUDIO)
     finally:
         await interruptor.close()
     return True, ""
@@ -264,7 +275,7 @@ async def _run_preflight(config: RunConfig) -> list[ProbeResult]:
     if isinstance(sim := config.user_simulator, CascadeSimulatorConfig):
         language = config.language.value
         probes.append(("USER_SIM_LLM", sim.model, _probe_user_sim_llm(sim)))
-        if sim.interruptions and sim.barge_in_model and sim.barge_in_model != sim.model:
+        if sim.interruptions:
             probes.append(("USER_SIM_BARGE_IN_LLM", sim.barge_in_model, _probe_user_sim_barge_in_llm(sim)))
         if sim.interruptions:
             probes.append(("USER_SIM_DECISIONS", sim.interruption_model, _probe_user_sim_decisions(sim)))

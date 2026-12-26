@@ -1,4 +1,9 @@
-"""Streaming transcription of the assistant's audio for the cascade caller."""
+"""Transcription of the assistant's audio for the cascade caller's turn history.
+
+The audio streams to the provider as it arrives, but only each committed segment's final transcript
+is used: it becomes the agent's line in the caller's history. Partials are never read; barge-in
+decisions and replies hear the agent's audio directly (see ``line_audio``).
+"""
 
 from __future__ import annotations
 
@@ -6,6 +11,7 @@ import asyncio
 import base64
 import json
 import os
+from collections.abc import Callable
 from contextlib import suppress
 from typing import Any
 
@@ -32,15 +38,16 @@ STT_SAMPLE_RATE = 16000
 change in the information it carries (scripts/measure_barge_in_latency.py, STT_BACKENDS)."""
 
 MIN_COMMIT_SECONDS = 0.3
-"""Scribe ignores a commit with less uncommitted audio than this, and sends no final for it."""
+"""Scribe's minimum uncommitted audio for a commit; less closes the session ("only 0.30s of uncommitted audio")."""
+COMMIT_PAD_SECONDS = MIN_COMMIT_SECONDS + 0.05
+"""What a short segment is padded to before its commit: exactly the minimum was rejected as below it."""
 
 
 class ScribeStreamingSTT:
     """Transcribes assistant audio continuously over ElevenLabs Scribe realtime.
 
-    Partials are tracked as they arrive so a listener can act on what has been heard
-    mid-utterance. Commits are manual: the caller decides where a segment ends rather
-    than the provider's VAD, so turn boundaries have a single owner.
+    Only final transcripts are kept. Commits are manual: the caller decides where a segment ends
+    rather than the provider's VAD, so turn boundaries have a single owner.
     """
 
     def __init__(
@@ -55,18 +62,14 @@ class ScribeStreamingSTT:
         self._api_key = api_key or os.environ.get("ELEVENLABS_API_KEY", "")
         self._connection: RealtimeConnection | None = None
         self._committed: list[str] = []
-        self.partial = ""
         self.error: str | None = None
         self._closing = False
         self.committed_event = asyncio.Event()
         self._pending_commits = 0
-        self._stale_commits = 0
-        """Commits whose segment was already taken from the partial; their late finals are dropped."""
         self._uncommitted_bytes = 0
         self._resample_state = None
-        self.updated = asyncio.Event()
-        """Set on every partial or committed transcript, so a listener can react to each update
-        (e.g. an interruption decision) without polling. Clear it before waiting."""
+        self.on_final: Callable[[str, int], None] | None = None
+        """Called with each final's text and the commits still owed a final when it arrived (diagnostics)."""
 
     async def start(self) -> None:
         """Open the realtime session."""
@@ -79,7 +82,6 @@ class ScribeStreamingSTT:
                 "language_code": self.language,
             }
         )
-        self._connection.on(RealtimeEvents.PARTIAL_TRANSCRIPT, self._on_partial)
         self._connection.on(RealtimeEvents.COMMITTED_TRANSCRIPT, self._on_committed)
         self._connection.on(RealtimeEvents.ERROR, self._on_error)
 
@@ -107,29 +109,16 @@ class ScribeStreamingSTT:
         if self._connection is not None:
             # A pause commit can follow an earlier one by a few ms of audio; pad the tail with silence so
             # Scribe accepts it, rather than never answering a commit that was counted as pending.
-            missing = int(MIN_COMMIT_SECONDS * STT_SAMPLE_RATE * 2) - self._uncommitted_bytes
+            missing = int(COMMIT_PAD_SECONDS * STT_SAMPLE_RATE * 2) - self._uncommitted_bytes
             if missing > 0:
                 await self._connection.send({"audio_base_64": base64.b64encode(bytes(missing)).decode("ascii")})
             self._uncommitted_bytes = 0
             await self._connection.commit()
 
-    def heard_text(self) -> str:
-        """Everything heard since the last ``take``, including the in-flight partial."""
-        return " ".join([*self._committed, self.partial]).strip()
-
-    def take(self, *, include_partial: bool = False) -> str:
-        """Return and clear the committed text, optionally with the in-flight partial.
-
-        With the partial, call ``expect_commit`` first so its segment gets closed: that final, and
-        those of commits already pending, repeat what is returned here, so they are dropped.
-        """
-        text = self.heard_text() if include_partial else " ".join(self._committed).strip()
+    def take(self) -> str:
+        """Return and clear the final text of the segments committed since the last ``take``."""
+        text = " ".join(self._committed).strip()
         self._committed.clear()
-        if include_partial:
-            self.partial = ""
-            self._stale_commits += self._pending_commits
-            self._pending_commits = 0
-            self.committed_event.set()
         return text
 
     async def stop(self) -> None:
@@ -144,20 +133,10 @@ class ScribeStreamingSTT:
             except Exception as exc:
                 logger.warning(f"Error closing caller STT: {exc}")
 
-    def _on_partial(self, data: dict[str, Any]) -> None:
-        self.partial = data.get("text", "")
-        logger.debug(f"Partial transcript ({self._pending_commits} commits pending): {self.partial[:120]!r}")
-        self.updated.set()
-
     def _on_committed(self, data: dict[str, Any]) -> None:
         text = data.get("text", "").strip()
-        self.partial = ""
-        self.updated.set()
-        # Scribe answers commits in order, so the oldest outstanding one is the stale one.
-        if self._stale_commits:
-            self._stale_commits -= 1
-            logger.debug(f"Dropping late final for an already-taken segment: {text[:120]!r}")
-            return
+        if self.on_final is not None:
+            self.on_final(text, self._pending_commits)
         if not self._pending_commits:
             # Scribe also commits on its own (e.g. a long unbroken stretch of speech). That text is real
             # and owes nobody a commit, so keep it rather than lose it or fail the call.
@@ -187,14 +166,21 @@ OPENAI_MIN_COMMIT_SECONDS = 0.1
 OPENAI_EMPTY_COMMIT_CODE = "input_audio_buffer_commit_empty"
 """The one error event that leaves the session usable; every other error fails the STT."""
 OPENAI_SESSION_TIMEOUT_SECONDS = 10.0
+OPENAI_OPEN_TIMEOUT_SECONDS = 10.0
+"""One handshake attempt (the websockets default)."""
+OPENAI_CONNECT_ATTEMPTS = 3
+OPENAI_CONNECT_RETRY_DELAY_SECONDS = 1.0
 
 
 class OpenAIStreamingSTT:
     """Transcribes assistant audio continuously over an OpenAI realtime transcription session.
 
-    Same contract as ``ScribeStreamingSTT``: partials are tracked as deltas arrive, and commits are manual
-    (no server VAD). ``prompt`` and ``keywords`` describe the call to the model: at the minimal delay they
-    cut wrong words about as much as a higher delay does, without its lag.
+    Same contract as ``ScribeStreamingSTT``: only completed transcripts are kept (deltas are ignored), and
+    commits are manual (no server VAD). ``prompt`` and ``keywords`` describe the call to the model.
+
+    ``delay`` trades partial lag for accuracy, and partials are never read, so it is set for accuracy: on a
+    recorded agent call (102s, 12 lines) "high" had WER 0.010 against 0.019 at "minimal", with the final
+    ~0.75s after the commit (max ~1.1s) against ~0.5s. "xhigh" was no better and its finals reached 1.7s.
     """
 
     def __init__(
@@ -202,7 +188,7 @@ class OpenAIStreamingSTT:
         model: str,
         *,
         language: str = "en",
-        delay: str = "minimal",
+        delay: str = "high",
         prompt: str | None = None,
         keywords: list[str] | None = None,
         api_key: str | None = None,
@@ -215,41 +201,45 @@ class OpenAIStreamingSTT:
         self._api_key = api_key or os.environ.get("OPENAI_API_KEY", "")
         self._ws: websockets.ClientConnection | None = None
         self._receiver: asyncio.Task | None = None
-        self._committed: list[str] = []
-        self._partials: dict[str, str] = {}
-        """Deltas so far of each item not yet completed, in arrival order."""
-        self._stale_items: set[str] = set()
-        """Items already taken with the partial; their late deltas are dropped."""
+        self._segments: dict[str, str | None] = {}
+        """Final text of each committed item in commit (acknowledgement) order; None while still owed."""
         self.error: str | None = None
         self._closing = False
         self._session_ready = asyncio.Event()
         self.committed_event = asyncio.Event()
+        self.on_final: Callable[[str, int], None] | None = None
+        """Called with each final's text and the commits still owed a final when it arrived (diagnostics)."""
         self._unacked_commits = 0
         """Expected commits OpenAI has not yet acknowledged with an item id."""
-        self._stale_unacked = 0
-        """Unacknowledged commits whose segment was already taken from the partial."""
         self._pending_items: set[str] = set()
         """Acknowledged commits still owed a final. Finals for different items may arrive out of order,
         so they are matched by item id rather than counted."""
         self._uncommitted_bytes = 0
         self._resample_state = None
-        self.updated = asyncio.Event()
-        """Set on every delta or completed transcript, so a listener can react to each update
-        (e.g. an interruption decision) without polling. Clear it before waiting."""
-
-    @property
-    def partial(self) -> str:
-        return "".join(self._partials.values()).strip()
 
     @property
     def _pending_commits(self) -> int:
         return self._unacked_commits + len(self._pending_items)
 
     async def start(self) -> None:
-        """Open the session and wait until it is configured; a rejected configuration sets ``error``."""
-        self._ws = await websockets.connect(
-            OPENAI_REALTIME_URL, additional_headers={"Authorization": f"Bearer {self._api_key}"}
-        )
+        """Open the session and wait until it is configured; a rejected configuration sets ``error``.
+
+        The handshake is retried: a dozen calls starting together can see one time out while OpenAI is slow to
+        accept connections, and a caller that cannot hear the agent would otherwise fail the call before it begins.
+        """
+        for attempt in range(1, OPENAI_CONNECT_ATTEMPTS + 1):
+            try:
+                self._ws = await websockets.connect(
+                    OPENAI_REALTIME_URL,
+                    additional_headers={"Authorization": f"Bearer {self._api_key}"},
+                    open_timeout=OPENAI_OPEN_TIMEOUT_SECONDS,
+                )
+                break
+            except (TimeoutError, OSError, websockets.InvalidHandshake) as exc:
+                if attempt == OPENAI_CONNECT_ATTEMPTS:
+                    raise
+                logger.warning(f"Caller STT failed to connect ({exc!r}); retrying")
+                await asyncio.sleep(OPENAI_CONNECT_RETRY_DELAY_SECONDS)
         self._receiver = asyncio.create_task(self._receive())
         await self._send(
             {
@@ -316,26 +306,13 @@ class OpenAIStreamingSTT:
             self._uncommitted_bytes = 0
             await self._send({"type": "input_audio_buffer.commit"})
 
-    def heard_text(self) -> str:
-        """Everything heard since the last ``take``, including the in-flight partial."""
-        return " ".join([*self._committed, self.partial]).strip()
+    def take(self) -> str:
+        """Return and clear the final text of the segments committed since the last ``take``, in commit order.
 
-    def take(self, *, include_partial: bool = False) -> str:
-        """Return and clear the committed text, optionally with the in-flight partial.
-
-        With the partial, call ``expect_commit`` first so its segment gets closed: that final, and
-        those of commits already pending, repeat what is returned here, so they are dropped.
+        Finals can complete out of order; a segment still owed its final stays for the next ``take``.
         """
-        text = self.heard_text() if include_partial else " ".join(self._committed).strip()
-        self._committed.clear()
-        if include_partial:
-            self._stale_items.update(self._partials)
-            self._stale_items.update(self._pending_items)
-            self._partials.clear()
-            self._pending_items.clear()
-            self._stale_unacked += self._unacked_commits
-            self._unacked_commits = 0
-            self.committed_event.set()
+        done = [item for item, text in self._segments.items() if text is not None]
+        text = " ".join(t for item in done if (t := self._segments.pop(item))).strip()
         return text
 
     async def stop(self) -> None:
@@ -374,8 +351,6 @@ class OpenAIStreamingSTT:
             self._session_ready.set()
         elif kind == "input_audio_buffer.committed":
             self._on_committed(data.get("item_id", ""))
-        elif kind == "conversation.item.input_audio_transcription.delta":
-            self._on_delta(data)
         elif kind == "conversation.item.input_audio_transcription.completed":
             self._on_completed(data.get("item_id", ""), data.get("transcript", ""))
         elif kind == "conversation.item.input_audio_transcription.failed":
@@ -391,47 +366,27 @@ class OpenAIStreamingSTT:
             else:
                 self._on_error(error)
 
-    def _on_delta(self, data: dict[str, Any]) -> None:
-        item, delta = data.get("item_id", ""), data.get("delta", "")
-        if item in self._stale_items or not delta:
-            return
-        self._partials[item] = self._partials.get(item, "") + delta
-        logger.debug(f"Partial transcript ({self._pending_commits} commits pending): {self.partial[:120]!r}")
-        self.updated.set()
-
     def _on_committed(self, item: str) -> None:
         # Commits are acknowledged in order, so the oldest unacknowledged one is the one acknowledged.
-        if self._stale_unacked:
-            self._stale_unacked -= 1
-            self._stale_items.add(item)
-        elif self._unacked_commits:
+        if self._unacked_commits:
             self._unacked_commits -= 1
             self._pending_items.add(item)
+            self._segments[item] = None
 
     def _on_rejected_commit(self) -> None:
         # Rejections, like acknowledgements, answer the oldest unacknowledged commit.
-        if self._stale_unacked:
-            self._stale_unacked -= 1
-        elif self._unacked_commits:
+        if self._unacked_commits:
             self._unacked_commits -= 1
         if self._pending_commits == 0:
             self.committed_event.set()
 
     def _on_completed(self, item: str, transcript: str) -> None:
         text = transcript.strip()
-        self._partials.pop(item, None)
-        self.updated.set()
-        if item in self._stale_items:
-            self._stale_items.discard(item)
-            logger.debug(f"Dropping late final for an already-taken segment: {text[:120]!r}")
-            return
+        if self.on_final is not None:
+            self.on_final(text, self._pending_commits)
         if item not in self._pending_items:
             logger.warning(f"Final transcript with no commit outstanding, keeping it: {text[:120]!r}")
-            if text:
-                self._committed.append(text)
-            return
-        if text:
-            self._committed.append(text)
+        self._segments[item] = text
         self._pending_items.discard(item)
         if self._pending_commits == 0:
             self.committed_event.set()
@@ -455,7 +410,7 @@ def create_caller_stt(
     language: str = "en",
     domain: str | None = None,
 ) -> CallerSTT:
-    """The caller's streaming STT for a ``CascadeSimulatorConfig.stt`` provider.
+    """The caller's STT (finals only) for a ``CascadeSimulatorConfig.stt`` provider.
 
     ``domain`` picks the call description from ``user_simulator.stt_prompt_{domain}`` and
     ``stt_keywords_{domain}`` (comma-separated) in the simulation prompts; a domain without them gets none.

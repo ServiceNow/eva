@@ -3,24 +3,34 @@ from __future__ import annotations
 import asyncio
 import base64
 import json
+import struct
 import wave
+from contextlib import aclosing
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
 
 import httpx
 import pytest
+from elevenlabs.realtime import RealtimeEvents
 from pydantic import ValidationError
 
 from eva.models.config import CascadeSimulatorConfig, PerturbationConfig
+from eva.user_simulator.cascade import phrase_cache as phrase_cache_module
+from eva.user_simulator.cascade import realtime_reply
 from eva.user_simulator.cascade import simulator as cascade_simulator
 from eva.user_simulator.cascade import tts as tts_module
-from eva.user_simulator.cascade.barge_in import MIN_GAP_MS, BargeIn, trim_silence
+from eva.user_simulator.cascade.barge_in import MIN_GAP_MS, TARGET_GAP_MS, BargeIn, ReplyReadyEstimate, trim_silence
 from eva.user_simulator.cascade.interruptor import DecisionsInterruptor
+from eva.user_simulator.cascade.line_audio import LineAudio, mulaw_wav
 from eva.user_simulator.cascade.phrase_cache import OPENER_SOUND, PhraseCache
+from eva.user_simulator.cascade.realtime_reply import AGENT_LINE_LABEL as REALTIME_LINE_LABEL
+from eva.user_simulator.cascade.realtime_reply import RealtimeReplier
+from eva.user_simulator.cascade.realtime_reply import session_config as realtime_session_config
+from eva.user_simulator.cascade.segments import first_segment
 from eva.user_simulator.cascade.simulator import CascadeUserSimulator, Sound, extract_turn
 from eva.user_simulator.cascade.stt import OpenAIStreamingSTT, ScribeStreamingSTT
-from eva.user_simulator.cascade.tts import TTS_SAMPLE_RATE, CartesiaStreamingTTS
+from eva.user_simulator.cascade.tts import TTS_SAMPLE_RATE, CartesiaStreamingTTS, CartesiaWebSocketTTS
 
 GOAL = {
     "high_level_user_goal": "Reset my password.",
@@ -49,7 +59,10 @@ def _no_router(monkeypatch):
     monkeypatch.setenv("ELEVENLABS_API_KEY", "test-key")
     monkeypatch.setenv("CARTESIA_API_KEY", "test-key")
     monkeypatch.setenv("OPENAI_API_KEY", "test-key")
+    monkeypatch.setenv("GOOGLE_API_KEY", "test-key")
     monkeypatch.setattr(cascade_simulator, "DecisionsInterruptor", MagicMock())
+    # The process-wide reply estimate would otherwise carry one test's barge-ins into the next.
+    monkeypatch.setattr(cascade_simulator, "REPLY_READY", ReplyReadyEstimate())
 
 
 def _simulator(tmp_path: Path, *, persona_id: int = 1, **kwargs) -> CascadeUserSimulator:
@@ -76,16 +89,15 @@ async def _chunks(*chunks: bytes):
 
 
 def _text_stream(*chunks: bytes, received: list[str] | None = None):
-    """A fake ``stream_text``: drains the text, as Cartesia would, then yields ``chunks``."""
+    """A fake TTS ``stream``: records each request's text in ``received`` and yields ``chunks`` for each."""
 
-    async def stream_text(text, voice_id, speed=None):
-        async for piece in text:
-            if received is not None:
-                received.append(piece)
+    async def stream(text, voice_id, speed=None):
+        if received is not None:
+            received.append(text)
         for chunk in chunks:
             yield chunk
 
-    return stream_text
+    return stream
 
 
 def _bridge(**attributes) -> MagicMock:
@@ -148,17 +160,29 @@ def test_system_prompt_is_built_once(tmp_path):
     simulator._build_prompt.assert_called_once()
 
 
-def test_stt_accumulates_committed_segments_and_partials():
+@pytest.mark.asyncio
+async def test_stt_listens_only_for_final_transcripts(monkeypatch):
+    connection = MagicMock(on=MagicMock())
+    scribe = MagicMock()
+    scribe.return_value.connect = AsyncMock(return_value=connection)
+    monkeypatch.setattr("eva.user_simulator.cascade.stt.ScribeRealtime", scribe)
+    stt = ScribeStreamingSTT("scribe_v2_realtime", api_key="x")
+
+    await stt.start()
+
+    events = [call.args[0] for call in connection.on.call_args_list]
+    assert RealtimeEvents.PARTIAL_TRANSCRIPT not in events
+    assert RealtimeEvents.COMMITTED_TRANSCRIPT in events
+
+
+def test_stt_take_returns_the_committed_finals_once():
     stt = ScribeStreamingSTT("scribe_v2_realtime", api_key="x")
     stt.expect_commit()
 
-    stt._on_committed({"text": "Hello,"})
-    stt._on_partial({"text": "how can"})
+    stt._on_committed({"text": "Hello, how can I help?"})
 
-    assert stt.heard_text() == "Hello, how can"
-    assert stt.take() == "Hello,"
-    assert stt.partial == "how can"
-    assert stt.heard_text() == "how can"
+    assert stt.take() == "Hello, how can I help?"
+    assert stt.take() == ""
 
 
 @pytest.mark.asyncio
@@ -201,7 +225,7 @@ async def test_stt_pads_a_commit_that_is_too_short_for_scribe():
     await stt.commit()
 
     padded = sum(len(base64.b64decode(c.args[0]["audio_base_64"])) for c in stt._connection.send.await_args_list)
-    assert padded >= 0.3 * 16000 * 2
+    assert padded > 0.3 * 16000 * 2  # exactly 0.3s was rejected as "only 0.30s"
     stt._connection.commit.assert_awaited_once()
 
 
@@ -248,7 +272,6 @@ async def test_collect_heard_text_fails_when_the_final_never_arrives(tmp_path, m
     monkeypatch.setattr(cascade_simulator, "TRANSCRIPT_WAIT_SECONDS", 0.01)
     simulator = _simulator(tmp_path)
     simulator._stt.expect_commit()
-    simulator._stt._on_partial({"text": "your ticket is"})
 
     with pytest.raises(RuntimeError, match="No final transcript"):
         await simulator._collect_heard_text(asyncio.get_running_loop().time())
@@ -380,49 +403,163 @@ def _trigger() -> BargeIn:
     return BargeIn(decision_ms=0.0, p_interrupt=0.0)
 
 
+LOUD_MULAW = b"\x10" * 160
+"""20ms of 8kHz mu-law well above the silence threshold, as the bridge delivers the agent's audio."""
+SILENT_MULAW = b"\xff" * 160
+"""20ms of 8kHz mu-law silence."""
+
+
+def _wav_samples(wav: bytes) -> bytes:
+    """The data chunk of a WAV file (the stdlib wave module reads only PCM, not mu-law)."""
+    start = wav.index(b"data") + 8
+    return wav[start : start + struct.unpack("<I", wav[start - 4 : start])[0]]
+
+
+def _finals(simulator: CascadeUserSimulator, *texts: str) -> None:
+    """Answer each commit the simulator requests with the next of ``texts`` (then ""), as the STT would."""
+    remaining = list(texts)
+    expect_commit = simulator._stt.expect_commit
+
+    def answered() -> None:
+        expect_commit()
+        text = remaining.pop(0) if remaining else ""
+        asyncio.get_running_loop().call_soon(simulator._stt._on_committed, {"text": text})
+
+    simulator._stt.expect_commit = answered
+
+
+class _FakeLineSession:
+    """A LineSession stand-in: records the barge-in notes it is asked to reply to, then streams ``deltas``."""
+
+    def __init__(self, *deltas: str, before=None) -> None:
+        self.deltas = deltas
+        self.before = before
+        self.notes: list[str] = []
+        self.fresh = False
+        self.uncommitted_ms = None
+
+    async def reply(self, note: str):
+        self.notes.append(note)
+        if self.before is not None:
+            await self.before()
+        for delta in self.deltas:
+            yield ("delta", delta)
+        yield ("final", ("".join(self.deltas), {"model": "gpt-realtime-test"}))
+
+
+def _ready_replier(simulator: CascadeUserSimulator) -> None:
+    """A replier whose turn session is open, so a decision that says interrupt can fire."""
+    simulator._replier = MagicMock(ready=MagicMock(return_value=True))
+
+
+def _replier(simulator: CascadeUserSimulator, *sessions: _FakeLineSession) -> MagicMock:
+    """Give the simulator a replier whose successive lines are ``sessions``."""
+    replier = MagicMock()
+    replier.take_line.side_effect = list(sessions)
+    simulator._replier = replier
+    return replier
+
+
 @pytest.mark.asyncio
 async def test_interrupt_decision_plays_opener_then_reply_once(tmp_path):
     simulator = _simulator(tmp_path)
 
-    async def decide(goal: str, history: list, heard: str) -> tuple[str, float]:
+    async def decide(goal: str, history: list, line_wav: bytes) -> tuple[str, float]:
         await asyncio.sleep(0)  # both requests are in flight before either answers
         return "interrupt", 0.9
 
     simulator._interruptor.decide = decide
     simulator._opener_phrases.entries = [("Sorry\u2014", b"\x07\x07")]
-    simulator._barge_in_llm.complete_stream = _llm_stream("It's 4471.")
-    simulator._tts.stream_text = _text_stream(SILENT_PCM, LOUD_PCM)
+    session = _FakeLineSession("It's 4471.")
+    replier = _replier(simulator, session)
+    simulator._tts.stream = _text_stream(SILENT_PCM, LOUD_PCM)
     simulator._audio_interface = _bridge()
     simulator._audio_interface.is_assistant_playing.return_value = True
     simulator._audio_interface.is_caller_playing.return_value = False
-    simulator._stt.partial = "Can I get your employee"
+    simulator._line_audio.append(LOUD_MULAW)
+    _finals(simulator, "Can I get your employee")
 
     # Two overlapping decisions both say interrupt; only the first barges in.
     await asyncio.gather(
-        simulator._decide("goal", "Can I get", _trigger()), simulator._decide("goal", "Can I get your", _trigger())
+        simulator._decide("goal", b"wav", 1.0, _trigger()), simulator._decide("goal", b"wav", 1.2, _trigger())
     )
 
     # The reply's leading silence is dropped, so it follows the opener with no padding.
     outputs = [call.args[0] for call in simulator._audio_interface.output.call_args_list]
     assert [outputs[0], outputs[1].lstrip(b"\x00"), outputs[2]] == [b"\x07\x07", LOUD_PCM.lstrip(b"\x00"), b"\x00\x00"]
     assert len(outputs[1]) > len(LOUD_PCM)  # held off the opener by the minimum gap
+    # The line's Realtime session (which heard the line) writes the reply; its final transcript reaches history.
+    replier.take_line.assert_called_once()
+    [note] = session.notes
+    assert '"Sorry—"' in note
+    replier.close_later.assert_called_once_with(session)
     assert simulator._history[-2:] == [
         {"role": "assistant", "content": "Can I get your employee"},
         {"role": "user", "content": "Sorry— It's 4471."},  # the opener is part of what the caller said
     ]
-    assert simulator._turn_active is False
-    assert simulator._stt._stale_commits == 1  # the cut-off segment's final will be dropped
+    assert simulator._turn_active is False and simulator._hearing_line is False
+    assert simulator._line_audio.seconds == 0  # what the agent says next is a new line
     [barge_in] = simulator.barge_ins
     assert (barge_in.heard, barge_in.content, barge_in.p_interrupt) == ("Can I get your employee", "It's 4471.", 0.9)
     assert barge_in.gap_ms is not None
 
 
 @pytest.mark.asyncio
+async def test_interrupted_line_is_logged_as_soon_as_its_final_arrives(tmp_path):
+    simulator = _simulator(tmp_path)
+    simulator._opener_phrases.entries = [("Wait,", b"\x07\x07")]
+    logged: list[str] = []
+    simulator._on_assistant_speaks = logged.append
+
+    async def final_lands_first() -> None:
+        await asyncio.sleep(0.01)  # the final lands while the reply is still being written
+        assert logged == ["Your flight is on the third"]
+
+    _replier(simulator, _FakeLineSession("No, the fourth.", before=final_lands_first))
+    simulator._tts.stream = _text_stream(LOUD_PCM)
+    simulator._audio_interface = _bridge(assistant_audio_starts=0, user_audio_starts=0, user_audio_started_at=None)
+    _finals(simulator, "Your flight is on the third")
+
+    await simulator._interrupt(_trigger())
+
+    assert logged == ["Your flight is on the third"]
+    assert simulator._history[-2:] == [
+        {"role": "assistant", "content": "Your flight is on the third"},
+        {"role": "user", "content": "Wait, No, the fourth."},
+    ]
+
+
+@pytest.mark.asyncio
+async def test_no_pause_commit_while_the_interrupted_line_is_being_transcribed(tmp_path):
+    simulator = _simulator(tmp_path)
+    simulator._request_commit = MagicMock()
+    bridge = _bridge(assistant_audio_ended_at=None, assistant_audio_starts=0)
+    bridge.is_assistant_playing.return_value = False
+    bridge.is_caller_playing.return_value = False
+    simulator._audio_interface = bridge
+    simulator._turn_active = True  # the barge-in is under way
+    simulator._hearing_line = True
+
+    runner = asyncio.create_task(simulator._run_turns())
+    bridge.is_assistant_playing.return_value = True
+    await asyncio.sleep(cascade_simulator.POLL_SECONDS * 2)
+    bridge.is_assistant_playing.return_value = False  # the agent stops under the barge-in
+    await asyncio.sleep(cascade_simulator.POLL_SECONDS * 3)
+    simulator._request_commit.assert_not_called()  # it would close the tail into the interrupted line
+
+    simulator._hearing_line = False
+    await asyncio.sleep(cascade_simulator.POLL_SECONDS * 3)
+    simulator._conversation_done.set()
+    await runner
+    simulator._request_commit.assert_called_once()
+
+
+@pytest.mark.asyncio
 async def test_barge_in_opener_is_timed_from_its_first_frame_on_the_wire(tmp_path):
     simulator = _simulator(tmp_path)
     simulator._opener_phrases.entries = [("Sorry—", LOUD_PCM)]
-    simulator._barge_in_llm.complete_stream = _llm_stream("It's 4471.")
-    simulator._tts.stream_text = _text_stream(LOUD_PCM)
+    _replier(simulator, _FakeLineSession("It's 4471."))
+    simulator._tts.stream = _text_stream(LOUD_PCM)
     bridge = _bridge(assistant_audio_starts=0, user_audio_starts=3, user_audio_started_at=None)
     bridge.is_assistant_playing.return_value = True
 
@@ -433,6 +570,7 @@ async def test_barge_in_opener_is_timed_from_its_first_frame_on_the_wire(tmp_pat
     bridge.output.side_effect = output
     simulator._audio_interface = bridge
     barge_in = _trigger()
+    _finals(simulator, "Can I get your ID?")
 
     await simulator._interrupt(barge_in)
 
@@ -443,10 +581,11 @@ async def test_barge_in_opener_is_timed_from_its_first_frame_on_the_wire(tmp_pat
 async def test_barge_in_gap_over_the_limit_fails_the_call(tmp_path, monkeypatch):
     simulator = _simulator(tmp_path)
     simulator._opener_phrases.entries = [("Sorry—", LOUD_PCM)]
-    simulator._barge_in_llm.complete_stream = _llm_stream("It's 4471.")
-    simulator._tts.stream_text = _text_stream(LOUD_PCM)
+    _replier(simulator, _FakeLineSession("It's 4471."), _FakeLineSession("It's 4471."))
+    simulator._tts.stream = _text_stream(LOUD_PCM)
     simulator._audio_interface = _bridge(assistant_audio_starts=0, user_audio_starts=0, user_audio_started_at=None)
     simulator._on_conversation_end = MagicMock()
+    _finals(simulator, "Can I get your ID?")
 
     await simulator._interrupt(_trigger())
     simulator._on_conversation_end.assert_not_called()  # within the limit
@@ -457,27 +596,650 @@ async def test_barge_in_gap_over_the_limit_fails_the_call(tmp_path, monkeypatch)
     assert len(simulator.barge_ins) == 2  # the slow barge-in is still recorded
 
 
+class _FakeRealtime:
+    """A Realtime connection stand-in: records what is sent, in order, and delivers events like a live socket.
+
+    Acknowledgements arrive as soon as items are created (the events an unread socket would pile up);
+    ``reply_events`` arrive once a response is requested; ``drop`` loses the connection.
+    """
+
+    def __init__(self, *reply_events: SimpleNamespace) -> None:
+        self.sent: list[tuple[str, dict]] = []
+        self.reply_events = list(reply_events)
+        self.closed = False
+        self._incoming: asyncio.Queue = asyncio.Queue()
+
+        self.warm_events: list[SimpleNamespace] | None = _warm_events()
+        """What a cache-warming (out-of-band) response.create is answered with; None answers nothing."""
+
+        def record(name: str, then=None) -> AsyncMock:
+            def send(**kwargs):
+                self.sent.append((name, kwargs))
+                if then is not None:
+                    then(**kwargs)
+
+            return AsyncMock(side_effect=send)
+
+        def acknowledge(**_) -> None:
+            self._incoming.put_nowait(SimpleNamespace(type="conversation.item.added"))
+
+        def committed(**_) -> None:
+            self._incoming.put_nowait(SimpleNamespace(type="input_audio_buffer.committed", item_id="audio-item"))
+
+        def respond(**kwargs) -> None:
+            if kwargs.get("response", {}).get("conversation") == "none":
+                for event in self.warm_events or []:
+                    self._incoming.put_nowait(event)
+                return
+            for event in self.reply_events:
+                self._incoming.put_nowait(event)
+
+        self.session = SimpleNamespace(update=record("session.update"))
+        self.conversation = SimpleNamespace(
+            item=SimpleNamespace(create=record("item.create", acknowledge), delete=record("item.delete"))
+        )
+        self.input_audio_buffer = SimpleNamespace(
+            append=record("append"), commit=record("commit", committed), clear=record("clear")
+        )
+        self.response = SimpleNamespace(create=record("response.create", respond), cancel=record("response.cancel"))
+
+    async def send_raw(self, data: str) -> None:
+        event = json.loads(data)
+        assert event["type"] == "input_audio_buffer.append"  # the only event sent raw
+        self.sent.append(("append", {"audio": event["audio"]}))
+
+    def push(self, event: SimpleNamespace) -> None:
+        self._incoming.put_nowait(event)
+
+    def drop(self) -> None:
+        self._incoming.put_nowait(ConnectionError("keepalive ping timeout"))
+
+    async def close(self) -> None:
+        self.closed = True
+        self._incoming.put_nowait(None)
+
+    def __aiter__(self):
+        return self._events()
+
+    async def _events(self):
+        while (event := await self._incoming.get()) is not None:
+            if isinstance(event, BaseException):
+                raise event
+            yield event
+
+    def items(self) -> list[dict]:
+        return [kwargs["item"] for name, kwargs in self.sent if name == "item.create"]
+
+    def warm_creates(self) -> list[dict]:
+        """The out-of-band (cache-warming) response.create requests."""
+        return [
+            kwargs
+            for name, kwargs in self.sent
+            if name == "response.create" and kwargs.get("response", {}).get("conversation") == "none"
+        ]
+
+    def reply_creates(self) -> list[dict]:
+        """The response.create requests that write the barge-in reply."""
+        return [
+            kwargs
+            for name, kwargs in self.sent
+            if name == "response.create" and kwargs.get("response", {}).get("conversation") != "none"
+        ]
+
+    def texts(self) -> list[tuple[str, str]]:
+        return [(item["role"], item["content"][0]["text"]) for item in self.items()]
+
+    def names(self) -> list[str]:
+        return [name for name, _ in self.sent]
+
+    def audio(self) -> bytes:
+        return b"".join(base64.b64decode(kwargs["audio"]) for name, kwargs in self.sent if name == "append")
+
+
+def _realtime_client(*connections: _FakeRealtime, enter=None) -> SimpleNamespace:
+    """A client whose successive connects return ``connections`` (or run ``enter``)."""
+    enter = enter or AsyncMock(side_effect=list(connections))
+    return SimpleNamespace(realtime=SimpleNamespace(connect=lambda model: SimpleNamespace(enter=enter)))
+
+
+def _warm_events(*, input_tokens: int = 4000, cached_tokens: int = 3800) -> list[SimpleNamespace]:
+    """A cache-warming response as Realtime answers it: created, its one token, done, all marked by metadata."""
+    response = SimpleNamespace(
+        id="warm-response",
+        metadata={realtime_reply.PURPOSE_KEY: realtime_reply.CACHE_WARM},
+        usage=SimpleNamespace(
+            input_tokens=input_tokens, input_token_details=SimpleNamespace(cached_tokens=cached_tokens)
+        ),
+    )
+    return [
+        SimpleNamespace(type="response.created", response=response),
+        SimpleNamespace(type="response.output_text.delta", delta="Ok", response_id="warm-response"),
+        SimpleNamespace(type="response.done", response=response),
+    ]
+
+
+def _reply_events(*deltas: str, input_tokens: int = 42) -> list[SimpleNamespace]:
+    return [
+        *(SimpleNamespace(type="response.output_text.delta", delta=delta) for delta in deltas),
+        SimpleNamespace(
+            type="response.done",
+            response=SimpleNamespace(
+                usage=SimpleNamespace(input_tokens=input_tokens), output=[SimpleNamespace(id="reply-item")]
+            ),
+        ),
+    ]
+
+
+async def _settle() -> None:
+    for _ in range(30):
+        await asyncio.sleep(0)
+
+
+def _line_messages() -> list[dict]:
+    return [
+        {"role": "system", "content": "CALLER PROMPT"},
+        {"role": "user", "content": "How can I help?"},  # the agent, in the caller's frame
+        {"role": "assistant", "content": "I need to change my flight."},  # the caller
+    ]
+
+
+@pytest.fixture(autouse=True)
+def _unbatched_realtime_audio(monkeypatch):
+    """Send line audio as it is fed, so tests can follow it chunk by chunk (batching has its own test)."""
+    monkeypatch.setattr(realtime_reply, "APPEND_BATCH_BYTES", 1)
+
+
+def _realtime_replier(*connections: _FakeRealtime, enter=None, messages=None, can_open=lambda: True):
+    """A RealtimeReplier on fake connections; ``messages`` is the live conversation list it reads."""
+    messages = messages if messages is not None else _line_messages()
+    replier = RealtimeReplier("gpt-realtime-test", lambda: list(messages), can_open, api_key="x")
+    replier._client = _realtime_client(*connections, enter=enter)
+    return replier
+
+
+async def _reply_to(reply, note: str = "NOTE") -> list:
+    return [item async for item in reply.reply(note)]
+
+
 @pytest.mark.asyncio
-async def test_barge_in_reply_streams_every_delta_to_one_tts_context(tmp_path):
+async def test_each_agent_turn_gets_its_own_connection_closed_when_the_turn_ends():
+    first, second = _FakeRealtime(), _FakeRealtime()
+    messages = _line_messages()
+    replier = _realtime_replier(first, second, messages=messages)
+
+    await replier.feed(b"a")
+    await replier.feed(b"b")
+    await _settle()
+    replier.end_line()  # answered by a regular turn
+    await _settle()
+    assert first.closed and "response.cancel" not in first.names()  # nothing was being generated
+    messages += [{"role": "user", "content": "What's your code?"}, {"role": "assistant", "content": "ZK3FFW."}]
+    await replier.feed(b"c")
+    await _settle()
+
+    session = realtime_session_config("CALLER PROMPT")
+    assert session["output_modalities"] == ["text"]  # Cartesia speaks; the model only writes
+    assert session["audio"]["input"]["turn_detection"] is None  # it never replies on its own
+    assert first.sent[0] == second.sent[0] == ("session.update", {"session": session})
+    assert first.texts() == [
+        ("user", "How can I help?"),
+        ("assistant", "I need to change my flight."),
+        ("user", REALTIME_LINE_LABEL),
+    ]
+    # The next turn's connection starts from the whole conversation, as text.
+    assert second.texts() == [
+        ("user", "How can I help?"),
+        ("assistant", "I need to change my flight."),
+        ("user", "What's your code?"),
+        ("assistant", "ZK3FFW."),
+        ("user", REALTIME_LINE_LABEL),
+    ]
+    assert (first.audio(), second.audio()) == (b"ab", b"c")
+    assert not second.closed
+    await replier.close()
+    assert second.closed
+
+
+@pytest.mark.asyncio
+async def test_line_audio_is_sent_in_batches_and_flushed_before_the_commit(monkeypatch):
+    monkeypatch.setattr(realtime_reply, "APPEND_BATCH_BYTES", 480)  # 60ms of 8kHz mu-law
+    monkeypatch.setattr(realtime_reply, "MIN_COMMIT_BYTES", 1)
+    connection = _FakeRealtime(*_reply_events("Wait."))
+    replier = _realtime_replier(connection)
+    for _ in range(4):  # 80ms in 20ms bridge chunks
+        await replier.feed(LOUD_MULAW)
+    await _settle()
+
+    appends = [kwargs for name, kwargs in connection.sent if name == "append"]
+    assert len(appends) == 2  # the first chunk opens the line; the next three go as one batch
+
+    await _reply_to(replier.take_line())
+
+    names = [name for name, _ in connection.sent]
+    assert names.count("append") == 2 and connection.audio() == LOUD_MULAW * 4  # nothing left behind
+    assert names.index("commit") > max(i for i, name in enumerate(names) if name == "append")
+    await replier.close()
+
+
+@pytest.mark.asyncio
+async def test_the_connection_is_read_continuously_while_lines_stream():
+    connection = _FakeRealtime()
+    replier = _realtime_replier(connection)
+    await replier.feed(b"a")
+    await _settle()
+
+    # Every acknowledgement was consumed: an unread socket stops answering keepalive pings and is dropped.
+    assert connection._incoming.empty()
+    assert replier._session._events.empty()  # none of them is a reply event
+    await replier.close()
+
+
+@pytest.mark.asyncio
+async def test_a_barge_in_commits_the_line_streams_the_reply_then_closes_the_connection(monkeypatch):
+    monkeypatch.setattr(realtime_reply, "MIN_COMMIT_BYTES", 1)
+    connection = _FakeRealtime(*_reply_events("No, ", "the fourth."))
+    replier = _realtime_replier(connection)
+    await replier.feed(b"line audio")
+    await _settle()
+    connection.sent.clear()
+
+    reply = replier.take_line()
+    items = await _reply_to(reply, "BARGE-IN NOTE")
+    await _settle()
+
+    assert connection.names() == ["commit", "item.create", "response.create"]
+    assert connection.texts()[0] == ("system", "BARGE-IN NOTE")
+    assert items[:2] == [("delta", "No, "), ("delta", "the fourth.")]
+    kind, (text, stats) = items[2]
+    assert (kind, text, stats["prompt_tokens"], stats["fresh_session"]) == ("final", "No, the fourth.", 42, False)
+    assert connection.closed  # the turn is over; the next line opens its own
+    assert replier.take_line() is None
+    await replier.close()
+
+
+@pytest.mark.asyncio
+async def test_a_reply_abandoned_mid_generation_is_cancelled_before_the_connection_closes():
+    deltas_only = [SimpleNamespace(type="response.output_text.delta", delta="No, ")]  # no response.done yet
+    connection = _FakeRealtime(*deltas_only)
+    replier = _realtime_replier(connection)
+    await replier.feed(b"line")
+
+    async with aclosing(replier.take_line().reply("NOTE")) as reply:
+        assert await anext(reply) == ("delta", "No, ")  # e.g. the call ends while the reply is being spoken
+    await _settle()
+
+    names = connection.names()
+    assert names.index("response.cancel") > names.index("response.create")  # not paid for past this point
+    assert connection.closed
+    await replier.close()
+
+
+@pytest.mark.asyncio
+async def test_a_barge_in_that_stopped_waiting_requests_no_reply(monkeypatch):
+    monkeypatch.setattr(realtime_reply, "REPLY_START_TIMEOUT_SECONDS", 0.01)
+    connection = _FakeRealtime(*_reply_events("Late."))
+    opened = asyncio.Event()
+
+    async def slow_enter():
+        await opened.wait()  # the handshake is still under way when the barge-in gives up
+        return connection
+
+    replier = _realtime_replier(enter=slow_enter)
+    await replier.feed(b"line")
+
+    with pytest.raises(TimeoutError):
+        await _reply_to(replier.take_line())
+    opened.set()
+    await _settle()
+
+    assert connection.reply_creates() == []  # only the cache warm-up was requested
+    await replier.close()
+
+
+@pytest.mark.asyncio
+async def test_a_call_holds_one_connection_at_a_time_and_close_waits_for_every_one():
+    connections = [_FakeRealtime() for _ in range(3)]
+    replier = _realtime_replier(*connections)
+    for chunk in (b"a", b"b", b"c"):
+        await replier.feed(chunk)
+        await _settle()
+        assert sum(bool(c.sent) and not c.closed for c in connections) == 1  # opened and still open
+        replier.end_line()
+    await replier.close()
+
+    assert all(c.closed for c in connections) and not replier._sessions
+
+
+@pytest.mark.asyncio
+async def test_a_reply_raises_a_realtime_error_during_the_reply():
+    error = SimpleNamespace(type="error", error=SimpleNamespace(message="rate limited"))
+    replier = _realtime_replier(_FakeRealtime(error))
+    await replier.feed(b"line")
+
+    with pytest.raises(RuntimeError, match="rate limited"):
+        await _reply_to(replier.take_line())
+    await replier.close()
+
+
+@pytest.mark.asyncio
+async def test_a_dropped_connection_takes_no_audio_and_the_reply_reopens_it_with_the_line():
+    dropped, fresh = _FakeRealtime(), _FakeRealtime(*_reply_events("Wait, that's wrong."))
+    replier = _realtime_replier(dropped, fresh)
+    await replier.feed(b"one ")
+    await _settle()
+    dropped.drop()  # e.g. a keepalive ping timeout
+    await _settle()
+    await replier.feed(b"two")  # dropped quietly: a broken connection never fails the call
+    await _settle()
+
+    reply = replier.take_line()
+    items = await _reply_to(reply)
+
+    assert dropped.audio() == b"one "
+    assert fresh.audio() == b"one two"  # the whole line, sent at once
+    assert fresh.texts()[:2] == [("user", "How can I help?"), ("assistant", "I need to change my flight.")]
+    assert items[-1][1][0] == "Wait, that's wrong." and reply.fresh and items[-1][1][1]["fresh_session"]
+    await replier.close()
+
+
+@pytest.mark.asyncio
+async def test_a_turn_whose_connection_failed_to_open_does_not_stop_the_next(monkeypatch):
+    monkeypatch.setattr(realtime_reply, "CONNECT_RETRY_DELAY_SECONDS", 0)
+    connection = _FakeRealtime()
+    replier = _realtime_replier(enter=AsyncMock(side_effect=[OSError("a"), OSError("b"), connection]))
+    await replier.feed(b"a")
+    await _settle()
+    replier.end_line()
+
+    await replier.feed(b"b")
+    await _settle()
+
+    assert connection.texts()[-1] == ("user", REALTIME_LINE_LABEL) and connection.audio() == b"b"
+    await replier.close()
+
+
+@pytest.mark.asyncio
+async def test_a_failed_connect_is_retried_once(monkeypatch):
+    monkeypatch.setattr(realtime_reply, "CONNECT_RETRY_DELAY_SECONDS", 0)
+    connection = _FakeRealtime()
+    enter = AsyncMock(side_effect=[OSError("timed out during opening handshake"), connection])
+    replier = _realtime_replier(enter=enter)
+
+    await replier.feed(b"line")
+    await _settle()
+
+    assert connection.audio() == b"line" and replier._session._broken is None
+    await replier.close()
+
+
+@pytest.mark.asyncio
+async def test_a_reply_fails_only_when_no_connection_can_be_opened(monkeypatch):
+    monkeypatch.setattr(realtime_reply, "CONNECT_RETRY_DELAY_SECONDS", 0)
+    replier = _realtime_replier(enter=AsyncMock(side_effect=OSError("refused")))
+    await replier.feed(b"line")
+    await _settle()
+
+    with pytest.raises(OSError, match="refused"):
+        await _reply_to(replier.take_line())
+    await replier.close()
+
+
+@pytest.mark.asyncio
+async def test_each_turn_session_warms_the_cache_over_exactly_the_conversation():
+    connection = _FakeRealtime(*_reply_events("No, ", "the fourth."))
+    replier = _realtime_replier(connection)
+    await replier.feed(LOUD_MULAW)
+    await _settle()
+
+    (warm,) = connection.warm_creates()
+    request = warm["response"]
+    item_ids = [item["id"] for item in connection.items()]
+    assert request["input"] == [{"type": "item_reference", "id": item_id} for item_id in item_ids]
+    assert connection.items()[-1]["content"][0]["text"] == REALTIME_LINE_LABEL  # the prefix the reply will have
+    assert (request["max_output_tokens"], request["output_modalities"]) == (1, ["text"])
+    names = connection.names()
+    assert names.index("response.create") < names.index("append")  # the line audio comes after the cached prefix
+
+    items = await _reply_to(replier.take_line())
+
+    assert items[:2] == [("delta", "No, "), ("delta", "the fourth.")]  # the warm-up's token never reaches it
+    stats = items[-1][1][1]
+    assert stats["cache_warm"] == {"input_tokens": 4000, "cached_tokens": 3800}
+    await replier.close()
+
+
+@pytest.mark.asyncio
+async def test_a_failed_cache_warm_up_leaves_the_session_usable():
+    connection = _FakeRealtime(*_reply_events("Wait."))
+    connection.warm_events = None
+    replier = _realtime_replier(connection)
+    await replier.feed(LOUD_MULAW)
+    await _settle()
+    (warm,) = connection.warm_creates()
+    error = SimpleNamespace(message="max_output_tokens too low", event_id=warm["event_id"])
+    connection.push(SimpleNamespace(type="error", error=error))
+    await _settle()
+
+    assert replier.ready()  # only the cache went cold
+    items = await _reply_to(replier.take_line())
+    assert items[-1][1][0] == "Wait."
+    assert items[-1][1][1]["cache_warm"] == {"error": "max_output_tokens too low"}
+    await replier.close()
+
+
+@pytest.mark.asyncio
+async def test_a_connection_reopened_at_the_barge_in_does_not_warm_the_cache():
+    broken, reopened = _FakeRealtime(), _FakeRealtime(*_reply_events("Wait."))
+    replier = _realtime_replier(broken, reopened)
+    await replier.feed(LOUD_MULAW)
+    await _settle()
+    broken.drop()
+    await _settle()
+
+    await _reply_to(replier.take_line())
+
+    assert reopened.warm_creates() == []  # the reply processes the same tokens now
+    assert len(reopened.reply_creates()) == 1
+    await replier.close()
+
+
+@pytest.mark.asyncio
+async def test_the_line_is_committed_periodically_and_a_short_remainder_is_not_committed(monkeypatch):
+    monkeypatch.setattr(realtime_reply, "APPEND_BATCH_BYTES", 160)  # every bridge chunk goes out on its own
+    connection = _FakeRealtime(*_reply_events("Wait."))
+    replier = _realtime_replier(connection)
+    chunks = realtime_reply.COMMIT_EVERY_BYTES // len(LOUD_MULAW) * 2 + 2  # two commits' worth, plus 40ms
+    for _ in range(chunks):
+        await replier.feed(LOUD_MULAW)
+    await _settle()
+
+    assert connection.names().count("commit") == 2  # committed as heard, while the agent talks
+
+    session = replier.take_line()
+    await _reply_to(session)
+
+    assert connection.names().count("commit") == 2  # 40ms is under Realtime's 100ms minimum: not committed
+    assert session.uncommitted_ms == 40.0
+    await replier.close()
+
+
+@pytest.mark.asyncio
+async def test_a_barge_in_commits_what_is_left_of_the_line_since_the_last_periodic_commit():
+    connection = _FakeRealtime(*_reply_events("Wait."))
+    replier = _realtime_replier(connection)
+    for _ in range(realtime_reply.MIN_COMMIT_BYTES // len(LOUD_MULAW)):  # exactly 100ms
+        await replier.feed(LOUD_MULAW)
+    await _settle()
+    assert "commit" not in connection.names()
+
+    session = replier.take_line()
+    await _reply_to(session)
+
+    names = connection.names()
+    assert names.index("commit") < len(names) - 1 - names[::-1].index("response.create")  # before the reply's
+    assert session.uncommitted_ms == 100.0
+    await replier.close()
+
+
+@pytest.mark.asyncio
+async def test_a_reply_on_a_line_with_no_audio_does_not_commit_an_empty_buffer():
+    connection = _FakeRealtime(*_reply_events("Sorry?"))
+    replier = _realtime_replier(connection, can_open=lambda: False)
+    replier._start_line()  # a barge-in with nothing heard of the line
+
+    items = await _reply_to(replier.take_line())
+
+    assert "commit" not in [name for name, _ in connection.sent]  # Realtime rejects an empty commit
+    assert items[-1][1][0] == "Sorry?"
+    await replier.close()
+
+
+@pytest.mark.asyncio
+async def test_a_line_is_held_during_a_caller_turn_and_starts_once_it_ends():
+    connection = _FakeRealtime()
+    caller_turn = [True]
+    replier = _realtime_replier(connection, can_open=lambda: not caller_turn[0])
+
+    await replier.feed(b"a")  # the agent starts its next line while the caller's turn is still being written
+    await _settle()
+    assert connection.sent == []
+    caller_turn[0] = False
+    await replier.feed(b"b")  # started now, with history that includes the caller's turn
+    await _settle()
+
+    assert connection.texts()[-1] == ("user", REALTIME_LINE_LABEL)
+    assert connection.audio() == b"ab"
+    await replier.close()
+
+
+@pytest.mark.asyncio
+async def test_a_barge_in_on_a_held_line_starts_it_with_everything_heard():
+    connection = _FakeRealtime(*_reply_events("Hold on."))
+    replier = _realtime_replier(connection, can_open=lambda: False)
+    await replier.feed(b"a")
+    await replier.feed(b"b")
+
+    reply = replier.take_line()
+    items = await _reply_to(reply)
+
+    assert connection.audio() == b"ab" and items[-1][1][0] == "Hold on."
+    assert replier.take_line() is None  # nothing heard since
+    await replier.close()
+
+
+def test_realtime_sessions_open_only_where_a_barge_in_is_possible(tmp_path):
+    simulator = _simulator(tmp_path)
+    simulator.simulator_config = CascadeSimulatorConfig(
+        model="gpt-test", interruption_first_turn=2, interruption_max_per_call=1
+    )
+    assert not simulator._barge_in_possible()  # before the first interruptible agent turn
+    simulator._caller_turns = 2
+    assert simulator._barge_in_possible()
+    simulator._barge_in_count = 1
+    assert not simulator._barge_in_possible()  # the per-call cap is reached
+    simulator._barge_in_count, simulator._hung_up = 0, True
+    assert not simulator._barge_in_possible()
+
+
+@pytest.mark.asyncio
+async def test_only_the_line_reaches_the_realtime_session(tmp_path):
+    simulator = _simulator(tmp_path)
+    simulator._stt = MagicMock(send=AsyncMock(), commit=AsyncMock())
+    simulator._replier = MagicMock(feed=AsyncMock())
+
+    simulator._on_assistant_audio(SILENT_MULAW)  # before the agent starts speaking
+    simulator._on_assistant_audio(LOUD_MULAW)
+    forwarder = asyncio.create_task(simulator._forward_assistant_audio())
+    while simulator._assistant_audio_queue.qsize():
+        await asyncio.sleep(0)
+    await asyncio.sleep(0)
+    forwarder.cancel()
+
+    simulator._replier.feed.assert_awaited_once_with(LOUD_MULAW)
+    assert simulator._stt.send.await_count == 2  # the STT still hears everything
+
+
+def test_ending_a_line_starts_the_next_one_afresh(tmp_path):
+    simulator = _simulator(tmp_path)
+    simulator._replier = MagicMock()
+    simulator._line_audio.append(LOUD_MULAW)
+
+    simulator._end_line()
+
+    assert simulator._line_audio.seconds == 0
+    simulator._replier.end_line.assert_called_once()
+
+
+@pytest.mark.asyncio
+async def test_barge_in_reply_speaks_its_first_segment_early_then_the_rest(tmp_path):
     simulator = _simulator(tmp_path)
     deltas = ["My ID is 4471, ", "and my name ", "is Sam. Thanks."]
-    simulator._barge_in_llm.complete_stream = _llm_stream(*deltas)
-    received: list[str] = []
-    audio = [b"\x00\x10" * 320, b"\x00\x20" * 320, LOUD_PCM]
-    simulator._tts.stream_text = _text_stream(*audio, received=received)
-    simulator._tts.stream = MagicMock()
+    first_rendered = asyncio.Event()
+    requests: list[tuple[str, int]] = []
+    first, rest = b"\x00\x10" * 320, b"\x00\x20" * 320
+
+    async def stream(text, voice_id, speed=None):
+        requests.append((text, len(session.delivered)))
+        if len(requests) == 1:
+            first_rendered.set()
+            await asyncio.sleep(0.01)  # the first segment renders slower than the rest arrives
+            yield first
+        else:
+            yield rest
+
+    class _Session(_FakeLineSession):
+        def __init__(self, *chunks: str) -> None:
+            super().__init__(*chunks)
+            self.delivered: list[str] = []
+
+        async def reply(self, note: str):
+            for delta in self.deltas:
+                self.delivered.append(delta)
+                yield ("delta", delta)
+                await asyncio.sleep(0)
+            yield ("final", ("".join(self.deltas), {"model": "gpt-realtime-test"}))
+
+    session = _Session(*deltas)
+    simulator._tts.stream = stream
     simulator._audio_interface = _bridge()
     barge_in = _trigger()
     barge_in.play_opener("Sorry\u2014", b"", now=0.0)
 
-    message, _, spoke = await simulator._speak_barge_in([], barge_in)
+    message, _, spoke = await simulator._speak_barge_in(session, "note", barge_in)
 
-    # Deltas go to TTS verbatim, spacing included; no client-side splitting.
-    assert received == deltas
-    simulator._tts.stream.assert_not_called()
+    # The first clause goes out after the first delta, before the rest is written; the rest goes as one request.
+    assert requests == [("My ID is 4471,", 1), ("and my name is Sam. Thanks.", 3)]
     outputs = [call.args[0] for call in simulator._audio_interface.output.call_args_list]
-    assert outputs == audio
+    assert outputs == [first, rest]  # in order, though the rest rendered first
     assert spoke and barge_in.content == "My ID is 4471, and my name is Sam. Thanks."
+
+
+@pytest.mark.parametrize(
+    ("buffer", "expected"),
+    [
+        ("please confirm the total cost, and make", ("please confirm the total cost,", " and make")),
+        ("No, wait", ("", "No, wait")),  # too few words before the break
+        ("It is S K F F W, not", ("", "It is S K F F W, not")),  # never ends on a spelled-out letter
+        ("it is 4.5 hours long and I need the", ("it is 4.5 hours long and I need", " the")),  # "4.5" is no break
+        ("please confirm the total cost before you bo", ("", "please confirm the total cost before you bo")),
+        (
+            "\u304a\u5ba2\u69d8\u306e\u4e88\u7d04\u3092\u78ba\u8a8d\u3057\u3066\u304f\u3060\u3055\u3044\u3002\u305d\u308c\u304b\u3089",
+            (
+                "\u304a\u5ba2\u69d8\u306e\u4e88\u7d04\u3092\u78ba\u8a8d\u3057\u3066\u304f\u3060\u3055\u3044\u3002",
+                "\u305d\u308c\u304b\u3089",
+            ),
+        ),
+        (
+            "\u4e88\u7d04\u756a\u53f7\u3092\u3082\u3046\u4e00\u5ea6\u78ba\u8a8d\u3057\u3066\u3044\u305f\u3060\u3051\u307e\u3059\u304b\u672c\u5f53\u306b",
+            (
+                "\u4e88\u7d04\u756a\u53f7\u3092\u3082\u3046\u4e00\u5ea6\u78ba\u8a8d\u3057\u3066\u3044\u305f\u3060",
+                "\u3051\u307e\u3059\u304b\u672c\u5f53\u306b",
+            ),
+        ),
+    ],
+)
+def test_first_segment_ends_at_a_speakable_break_in_any_script(buffer, expected):
+    assert first_segment(buffer) == expected
 
 
 def test_barge_in_times_the_gap_after_the_opener():
@@ -485,12 +1247,15 @@ def test_barge_in_times_the_gap_after_the_opener():
     barge_in.decision_ms = 150.0
     barge_in.play_opener("Sorry\u2014", bytes(TTS_SAMPLE_RATE // 5 * 2), now=10.2)  # 200ms opener
 
+    barge_in.text_at = 10.45  # the reply model's first text
     assert barge_in.audible(SILENT_PCM, now=10.55) == b""
     assert barge_in.audible(SILENT_PCM + LOUD_PCM, now=10.6) == LOUD_PCM
     latency = barge_in.record()
 
     assert latency.decision_ms == 150.0
     assert latency.gap_ms == pytest.approx(200.0)  # opener ended at 10.4, reply audible at 10.6
+    # The split, from the opener's start: model to first text, then TTS to first audio.
+    assert (latency.opener_ms, latency.first_text_ms, latency.first_audio_ms) == pytest.approx((200.0, 250.0, 400.0))
 
 
 def test_barge_in_reply_ready_before_opener_ends_is_padded_to_the_min_gap():
@@ -513,19 +1278,36 @@ def test_trim_silence_keeps_only_loud_windows():
     assert trim_silence(SILENT_PCM + LOUD_PCM + SILENT_PCM) == LOUD_PCM
 
 
-def test_stt_take_with_partial_drops_the_finals_it_already_returned():
-    stt = ScribeStreamingSTT("scribe_v2_realtime", api_key="x")
-    stt._on_committed({"text": "Hello,"})
-    stt._on_partial({"text": "can I get your"})
-    stt.expect_commit()
+def test_line_audio_drops_leading_silence_but_keeps_pauses():
+    line = LineAudio()
+    line.append(SILENT_MULAW)
+    assert line.seconds == 0
 
-    assert stt.take(include_partial=True) == "Hello, can I get your"
-    assert stt.committed_event.is_set()
-    stt._on_committed({"text": "can I get your ID?"})  # the barge-in's segment
-    stt.expect_commit()
-    stt._on_committed({"text": "Thanks."})
+    line.append(LOUD_MULAW)
+    line.append(SILENT_MULAW)
+    assert line.seconds == pytest.approx(0.04)
 
-    assert stt.take() == "Thanks."
+    assert _wav_samples(line.take()) == LOUD_MULAW + SILENT_MULAW
+    assert line.seconds == 0
+
+
+def test_line_audio_wav_keeps_only_the_most_recent_part():
+    line = LineAudio()
+    for _ in range(50):  # 1s
+        line.append(LOUD_MULAW)
+
+    assert len(_wav_samples(line.wav(max_seconds=0.5))) == 4000
+    assert line.seconds == pytest.approx(1.0)  # not taken
+
+
+def test_line_audio_is_sent_as_the_mu_law_it_arrived_in():
+    wav = mulaw_wav(b"\x10\x20\x30")
+
+    assert wav[:4] == b"RIFF" and wav[8:12] == b"WAVE"
+    assert struct.unpack("<I", wav[4:8])[0] == len(wav) - 8
+    fmt, channels, rate, byte_rate, block_align, bits = struct.unpack("<HHIIHH", wav[20:36])
+    assert (fmt, channels, rate, byte_rate, block_align, bits) == (7, 1, 8000, 8000, 1, 8)
+    assert _wav_samples(wav) == b"\x10\x20\x30"
 
 
 @pytest.mark.asyncio
@@ -536,22 +1318,22 @@ async def test_no_interrupt_while_caller_is_speaking(tmp_path):
     simulator._audio_interface.is_assistant_playing.return_value = True
     simulator._audio_interface.is_caller_playing.return_value = True
 
-    await simulator._decide("goal", "Can I get your", _trigger())
+    await simulator._decide("goal", b"wav", 1.0, _trigger())
 
     simulator._audio_interface.output.assert_not_called()
 
 
-def test_forced_interruptions_hit_every_nth_agent_turn_after_enough_updates(tmp_path):
+def test_forced_interruptions_hit_every_nth_agent_turn_after_enough_speech(tmp_path):
     simulator = _simulator(tmp_path)
-    assert not simulator._forces_interruption(4, 99)  # off by default
+    assert not simulator._forces_interruption(4, 99.0)  # off by default
     simulator.simulator_config = CascadeSimulatorConfig(
-        model="gpt-test", forced_interruption_every_turns=5, forced_interruption_after_updates=15
+        model="gpt-test", forced_interruption_every_turns=5, forced_interruption_after_seconds=5.0
     )
 
-    forced = [turn for turn in range(15) if simulator._forces_interruption(turn, 15)]
+    forced = [turn for turn in range(15) if simulator._forces_interruption(turn, 5.0)]
     assert forced == [4, 9, 14]
-    assert not simulator._forces_interruption(4, 14)
-    assert simulator._forces_interruption(4, 16)  # a later update still fires if the 15th could not
+    assert not simulator._forces_interruption(4, 4.0)
+    assert simulator._forces_interruption(4, 6.0)  # a later poll still fires if the first could not
 
 
 @pytest.mark.asyncio
@@ -559,16 +1341,16 @@ async def test_forced_decision_barges_in_over_a_keep_listening_verdict(tmp_path)
     simulator = _simulator(tmp_path)
     simulator._interruptor.decide = AsyncMock(return_value=("keep_listening", 0.1))
     simulator._opener_phrases.entries = [("Sorry—", b"\x07\x07")]
-    simulator._barge_in_llm.complete_stream = _llm_stream("It's 4471.")
-    simulator._tts.stream_text = _text_stream(LOUD_PCM)
+    _replier(simulator, _FakeLineSession("It's 4471."))
+    simulator._tts.stream = _text_stream(LOUD_PCM)
     simulator._audio_interface = _bridge()
     simulator._audio_interface.is_assistant_playing.return_value = True
     simulator._audio_interface.is_caller_playing.return_value = False
-    simulator._stt.partial = "Can I get your employee"
+    _finals(simulator, "Can I get your employee")
     trigger = _trigger()
     trigger.forced = True
 
-    await simulator._decide("goal", "Can I get your", trigger)
+    await simulator._decide("goal", b"wav", 1.0, trigger)
 
     simulator._interruptor.decide.assert_awaited_once()  # the real decision is still made
     [barge_in] = simulator.barge_ins
@@ -597,71 +1379,144 @@ async def test_tts_streams_sample_aligned_chunks_and_raises_on_error():
 
 
 class _FakeCartesiaSocket:
-    """Records sent requests; answers each finished context with ``replies`` tagged by its context_id."""
+    """A Cartesia TTS WebSocket: answers each request with ``chunks`` (base64) then done, on its context.
 
-    def __init__(self, *replies: dict, stale: dict | None = None) -> None:
-        self.sent: list[dict] = []
-        self._replies, self._stale = replies, stale
-        self._inbox: asyncio.Queue[str] = asyncio.Queue()
-        self.state = tts_module.State.OPEN
+    ``respond`` returns the events for a request, or None to drop the socket instead of answering.
+    """
 
-    async def send(self, raw: str) -> None:
-        request = json.loads(raw)
-        self.sent.append(request)
-        if request.get("continue") is False:
-            if self._stale:
-                self._inbox.put_nowait(json.dumps(self._stale))
-            for reply in self._replies:
-                self._inbox.put_nowait(json.dumps({**reply, "context_id": request["context_id"]}))
+    def __init__(self, respond) -> None:
+        self.respond = respond
+        self.requests: list[dict] = []
+        self._incoming: asyncio.Queue = asyncio.Queue()
+
+    async def send(self, data: str) -> None:
+        request = json.loads(data)
+        self.requests.append(request)
+        if request.get("cancel"):
+            return
+        events = self.respond(request)
+        if events is None:
+            self._incoming.put_nowait(ConnectionError("dropped"))
+            return
+        for event in events:
+            self._incoming.put_nowait(json.dumps({**event, "context_id": request["context_id"]}))
+
+    async def close(self) -> None:
+        self._incoming.put_nowait(None)
 
     def __aiter__(self):
-        return self
+        return self._events()
 
-    async def __anext__(self) -> str:
-        return await self._inbox.get()
-
-
-async def _pieces(*pieces: str):
-    for piece in pieces:
-        yield piece
+    async def _events(self):
+        while (event := await self._incoming.get()) is not None:
+            if isinstance(event, BaseException):
+                raise event
+            yield event
 
 
-@pytest.mark.asyncio
-async def test_tts_stream_text_sends_continuations_and_yields_aligned_audio():
-    tts = CartesiaStreamingTTS("sonic-3.5", api_key="x")
-    odd = base64.b64encode(b"\x01\x02\x03").decode()
-    tail = base64.b64encode(b"\x04").decode()
-    ws = _FakeCartesiaSocket(
-        {"type": "chunk", "data": odd},
-        {"type": "chunk", "data": tail},
-        {"type": "done", "done": True},
-        stale={"type": "chunk", "data": odd, "context_id": "cancelled-earlier"},
-    )
-    tts._ws = ws
+def _cartesia_sockets(monkeypatch, *sockets: _FakeCartesiaSocket) -> list[dict]:
+    """Serve ``sockets`` to successive connects; returns the connect calls' kwargs."""
+    connects: list[dict] = []
+    queue = list(sockets)
 
-    audio = [chunk async for chunk in tts.stream_text(_pieces("こんにちは、", "", "元気です。"), voice_id="v")]
+    async def connect(url, **kwargs):
+        connects.append({"url": url, **kwargs})
+        return queue.pop(0)
 
-    assert audio == [b"\x01\x02", b"\x03\x04"]  # the stale context's audio is dropped
-    assert [(r["transcript"], r["continue"]) for r in ws.sent] == [
-        ("こんにちは、", True),
-        ("元気です。", True),
-        ("", False),
-    ]
-    assert {r["context_id"] for r in ws.sent} == {ws.sent[0]["context_id"]}
-    assert ws.sent[0]["max_buffer_delay_ms"] == tts_module.STREAM_BUFFER_DELAY_MS
+    monkeypatch.setattr(tts_module.websockets, "connect", connect)
+    monkeypatch.setattr(tts_module, "WS_RETRY_DELAY_SECONDS", 0.0)
+    return connects
+
+
+def _audio_events(*pcm: bytes) -> list[dict]:
+    chunks = [{"type": "chunk", "data": base64.b64encode(data).decode(), "done": False} for data in pcm]
+    return [*chunks, {"type": "done", "done": True}]
 
 
 @pytest.mark.asyncio
-async def test_tts_stream_text_with_no_text_sends_nothing_and_raises_on_error():
-    tts = CartesiaStreamingTTS("sonic-3.5", api_key="x")
-    tts._ws = _FakeCartesiaSocket()
-    assert [chunk async for chunk in tts.stream_text(_pieces(), voice_id="v")] == []
-    assert tts._ws.sent == []
+async def test_websocket_tts_multiplexes_requests_on_one_socket(monkeypatch):
+    socket = _FakeCartesiaSocket(lambda request: _audio_events(request["transcript"].encode()[:3], b"\x09"))
+    connects = _cartesia_sockets(monkeypatch, socket)
+    tts = CartesiaWebSocketTTS("sonic-3.6", api_key="key")
 
-    tts._ws = _FakeCartesiaSocket({"type": "error", "message": "bad voice"})
+    async def render(text: str, **kwargs) -> list[bytes]:
+        return [chunk async for chunk in tts.stream(text, voice_id="v", **kwargs)]
+
+    first, rest = await asyncio.gather(render("abc"), render("xyz", speed=1.1))
+
+    assert (first, rest) == ([b"ab", b"c\x09"], [b"xy", b"z\x09"])  # sample-aligned across chunks, per context
+    assert len(connects) == 1 and connects[0]["additional_headers"]["X-API-Key"] == "key"
+    contexts = {request["context_id"] for request in socket.requests}
+    assert len(contexts) == 2 and all(request["continue"] is False for request in socket.requests)
+    assert socket.requests[1]["generation_config"] == {"speed": 1.1}
+    await tts.close()
+
+
+@pytest.mark.asyncio
+async def test_websocket_tts_raises_on_an_error_event(monkeypatch):
+    error = {"type": "error", "title": "Bad request", "message": "bad voice", "status_code": 400, "done": True}
+    _cartesia_sockets(monkeypatch, _FakeCartesiaSocket(lambda request: [error]))
+    tts = CartesiaWebSocketTTS("sonic-3.6", api_key="key")
+
     with pytest.raises(RuntimeError, match="bad voice"):
-        [chunk async for chunk in tts.stream_text(_pieces("Hi."), voice_id="v")]
-    assert tts._ws.sent[-1]["cancel"] is True
+        [chunk async for chunk in tts.stream("Hi", voice_id="v")]
+    await tts.close()
+
+
+@pytest.mark.asyncio
+async def test_websocket_tts_retries_a_line_whose_socket_dropped_before_audio(monkeypatch):
+    dropping = _FakeCartesiaSocket(lambda request: None)
+    healthy = _FakeCartesiaSocket(lambda request: _audio_events(b"\x01\x02"))
+    connects = _cartesia_sockets(monkeypatch, dropping, healthy)
+    tts = CartesiaWebSocketTTS("sonic-3.6", api_key="key")
+
+    assert [chunk async for chunk in tts.stream("Hi", voice_id="v")] == [b"\x01\x02"]
+    assert len(connects) == 2 and len(healthy.requests) == 1
+    await tts.close()
+
+
+@pytest.mark.asyncio
+async def test_websocket_tts_reopens_a_dropped_socket_before_the_next_line(monkeypatch):
+    first = _FakeCartesiaSocket(lambda request: _audio_events(b"\x01\x02"))
+    second = _FakeCartesiaSocket(lambda request: _audio_events(b"\x03\x04"))
+    connects = _cartesia_sockets(monkeypatch, first, second)
+    tts = CartesiaWebSocketTTS("sonic-3.6", api_key="key")
+    await tts.warm_up("v")
+
+    first._incoming.put_nowait(ConnectionError("idle timeout"))  # dropped between lines
+    await _settle()
+
+    assert len(connects) == 2 and tts._ws is second  # reopened at once, not when the next line needs it
+    assert [chunk async for chunk in tts.stream("Hi", voice_id="v")] == [b"\x03\x04"]
+    await tts.close()
+
+
+def test_tts_transport_selects_the_client():
+    assert isinstance(tts_module.create_caller_tts("websocket", "sonic-3.6"), CartesiaWebSocketTTS)
+    assert isinstance(tts_module.create_caller_tts("sse", "sonic-3.6"), CartesiaStreamingTTS)
+    assert CascadeSimulatorConfig(model="gpt-test").tts_transport == "websocket"
+
+
+def test_reply_ready_estimate_is_the_median_of_recent_barge_ins():
+    estimate = ReplyReadyEstimate(prior_ms=1000.0, window=3)
+    assert estimate.expected_ms() == 1000.0
+    for ms in (400.0, 2000.0, 900.0, 800.0):  # the oldest falls out of the window
+        estimate.observe(ms)
+    assert estimate.expected_ms() == 900.0
+    assert estimate.opener_target_ms() == 900.0 - TARGET_GAP_MS
+
+
+def test_opener_is_picked_to_cover_the_expected_reply_time():
+    def pcm(ms: int) -> bytes:
+        return bytes(TTS_SAMPLE_RATE * 2 * ms // 1000)
+
+    cache = PhraseCache([])
+    cache.entries = [("short", pcm(600)), ("mid", pcm(800)), ("mid2", pcm(900)), ("long", pcm(1100))]
+
+    # Every opener long enough to cover the reply stays in the draw: a longer one only delays it, at the minimum gap.
+    assert {cache.pick_for(850.0)[0] for _ in range(100)} == {"mid", "mid2", "long"}
+    assert {cache.pick_for(400.0)[0] for _ in range(100)} == {"short", "mid", "mid2", "long"}  # a fast reply
+    assert cache.pick_for(1600.0)[0] == "long"  # none covers it: the longest
 
 
 @pytest.mark.asyncio
@@ -722,6 +1577,209 @@ async def test_assistant_line_spoken_during_caller_turn_gets_its_own_turn(tmp_pa
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("agent_stops_first", [True, False])
+async def test_agent_speech_the_caller_talked_over_and_the_agent_dropped_gets_no_reply(
+    tmp_path, monkeypatch, agent_stops_first
+):
+    monkeypatch.setattr(cascade_simulator, "TURN_SETTLE_SECONDS", 0)
+    monkeypatch.setattr(cascade_simulator, "POLL_SECONDS", 0.001)
+    simulator = _simulator(tmp_path)
+    bridge = _bridge(assistant_audio_starts=0, assistant_audio_ended_at=None)
+    bridge.is_assistant_playing.return_value = False
+    bridge.is_caller_playing.return_value = False
+    simulator._audio_interface = bridge
+    simulator._request_commit = MagicMock()
+    simulator._collect_heard_text = AsyncMock(side_effect=["What is your ID?", "Would you like the paid change?"])
+    simulator.event_logger = MagicMock()
+    replied_to: list[str] = []
+
+    async def take_turn(text):
+        replied_to.append(text)
+        if len(replied_to) == 1:
+            # The agent goes on while the caller's reply is written, and the caller's reply starts over it.
+            bridge.assistant_audio_starts += 1
+            bridge.is_assistant_playing.return_value = True
+            bridge.is_caller_playing.return_value = True
+            simulator._agent_talked_over = True  # as the forwarder marks agent audio under a caller utterance
+        return False
+
+    simulator._take_turn = take_turn
+
+    async def call() -> None:
+        bridge.is_assistant_playing.return_value = True  # the agent's first line
+        await asyncio.sleep(0.02)
+        bridge.is_assistant_playing.return_value = False
+        while not replied_to:
+            await asyncio.sleep(0.005)
+        await asyncio.sleep(0.02)
+        if agent_stops_first:
+            bridge.is_assistant_playing.return_value = False  # the agent yields to the caller
+            await asyncio.sleep(0.02)
+            bridge.is_caller_playing.return_value = False
+        else:
+            bridge.is_caller_playing.return_value = False
+            await asyncio.sleep(0.02)
+            bridge.is_assistant_playing.return_value = False  # the agent talked on past the caller
+        await asyncio.sleep(0.05)
+        simulator._conversation_done.set()
+
+    await asyncio.gather(simulator._run_turns(), call())
+
+    if agent_stops_first:
+        assert replied_to == ["What is your ID?"]  # the agent answers the caller next; no reply, no repeat request
+        assert simulator._history[-1] == {"role": "assistant", "content": "Would you like the paid change?"}
+        simulator.event_logger.log_event.assert_any_call(
+            "agent_talked_over", {"text": "Would you like the paid change?", "speech_seconds": 0.0}
+        )
+    else:
+        assert replied_to == ["What is your ID?", "Would you like the paid change?"]
+
+
+@pytest.mark.asyncio
+async def test_a_barge_in_records_the_agent_speech_its_decision_did_not_hear(tmp_path):
+    simulator = _simulator(tmp_path)
+    simulator._interruptor.decide = AsyncMock(return_value=("interrupt", 0.95))
+    simulator._can_interrupt = MagicMock(return_value=True)
+    simulator._interrupt = AsyncMock()
+    _ready_replier(simulator)
+    for _ in range(50):  # 1s of the line heard by the time the verdict lands
+        simulator._line_audio.append(LOUD_MULAW)
+
+    barge_in = _trigger()
+    await simulator._decide("goal", b"wav", 0.6, barge_in)  # the decision heard the first 0.6s
+
+    simulator._interrupt.assert_awaited_once_with(barge_in)
+    assert barge_in.missed_ms == pytest.approx(400.0)
+    assert barge_in.record().missed_ms == pytest.approx(400.0)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("forced", [False, True])
+async def test_no_barge_in_fires_without_an_open_reply_session(tmp_path, forced):
+    simulator = _simulator(tmp_path)
+    simulator._interruptor.decide = AsyncMock(return_value=("interrupt", 0.95))
+    simulator._can_interrupt = MagicMock(return_value=True)
+    simulator._interrupt = AsyncMock()
+    simulator._replier = MagicMock(ready=MagicMock(return_value=False))  # e.g. its handshake timed out
+    simulator.event_logger = MagicMock()
+
+    await simulator._decide("goal", b"wav", 3.0, BargeIn(decision_ms=0.0, p_interrupt=0.0, forced=forced))
+
+    simulator._interrupt.assert_not_awaited()  # no opener with nothing able to follow it
+    [(name, decision)] = [c.args for c in simulator.event_logger.log_event.call_args_list]
+    assert name == "interruption_decision" and (decision["reply_ready"], decision["fired"]) == (False, False)
+
+
+@pytest.mark.asyncio
+async def test_a_turn_session_is_ready_only_once_open_and_while_unbroken():
+    connection = _FakeRealtime()
+    opened = asyncio.Event()
+
+    async def slow_enter():
+        await opened.wait()
+        return connection
+
+    replier = _realtime_replier(enter=slow_enter)
+    await replier.feed(b"a")
+    await _settle()
+    assert not replier.ready()  # still connecting
+    opened.set()
+    await _settle()
+    assert replier.ready()
+    connection.drop()
+    await _settle()
+    assert not replier.ready()
+    await replier.close()
+
+
+@pytest.fixture(autouse=True)
+def _fresh_phrase_renders(monkeypatch):
+    """Phrases rendered by one test are never served to another."""
+    monkeypatch.setattr(phrase_cache_module, "_rendered", {})
+
+
+class _CountingTTS:
+    """Renders each phrase as LOUD_PCM, counting the requests per (voice, phrase)."""
+
+    model, language = "sonic-test", "en"
+
+    def __init__(self, fail_first: bool = False) -> None:
+        self.requests: list[tuple[str, str]] = []
+        self.fail_first = fail_first
+
+    async def stream(self, text: str, *, voice_id: str, speed=None):
+        self.requests.append((voice_id, text))
+        await asyncio.sleep(0)  # calls starting together all ask before the first render finishes
+        if self.fail_first and len(self.requests) == 1:
+            raise RuntimeError("Cartesia 429")
+        yield LOUD_PCM
+
+
+@pytest.mark.asyncio
+async def test_calls_starting_together_share_one_render_of_each_phrase():
+    tts = _CountingTTS()
+    caches = [PhraseCache(["Sorry—", "Wait—"]) for _ in range(6)]
+
+    await asyncio.gather(*(cache.render(tts, "voice-f") for cache in caches))
+    await PhraseCache(["Sorry—"]).render(tts, "voice-m")  # another voice is its own render
+
+    assert sorted(tts.requests) == [("voice-f", "Sorry—"), ("voice-f", "Wait—"), ("voice-m", "Sorry—")]
+    assert all(cache.entries == [("Sorry—", LOUD_PCM), ("Wait—", LOUD_PCM)] for cache in caches)
+
+
+@pytest.mark.asyncio
+async def test_a_failed_render_is_retried_by_the_next_call():
+    tts = _CountingTTS(fail_first=True)
+    with pytest.raises(RuntimeError, match="429"):
+        await PhraseCache(["Sorry—"]).render(tts, "voice-f")
+
+    cache = PhraseCache(["Sorry—"])
+    await cache.render(tts, "voice-f")
+
+    assert len(tts.requests) == 2 and cache.entries == [("Sorry—", LOUD_PCM)]
+
+
+@pytest.mark.asyncio
+async def test_what_the_stt_is_sent_is_saved_with_each_commit_and_final_placed_in_it(tmp_path):
+    simulator = _simulator(tmp_path)
+    simulator._stt = MagicMock(send=AsyncMock(), commit=AsyncMock())
+    simulator._audio_interface = None
+    simulator.event_logger = MagicMock()
+
+    simulator._on_assistant_audio(LOUD_MULAW)
+    simulator._request_commit()
+    simulator._on_assistant_audio(SILENT_MULAW)  # the commit goes behind this chunk
+    forwarder = asyncio.create_task(simulator._forward_assistant_audio())
+    while simulator._assistant_audio_queue.qsize():
+        await asyncio.sleep(0)
+    await asyncio.sleep(0)
+    forwarder.cancel()
+    simulator._log_stt_final("Your flight is on time.", 1)
+    simulator._save_stt_input()
+
+    events = [c.args for c in simulator.event_logger.log_event.call_args_list]
+    assert ("stt_commit", {"input_ms": 40.0}) in events
+    assert ("stt_final", {"text": "Your flight is on time.", "pending_commits": 1, "input_ms": 40.0}) in events
+    saved = (tmp_path / cascade_simulator.STT_INPUT_FILE).read_bytes()
+    assert _wav_samples(saved) == LOUD_MULAW + SILENT_MULAW  # in the order, and at the rate, the STT got it
+
+
+def test_line_audio_counts_only_speech_level_audio_as_speech():
+    line = LineAudio()
+    line.append(LOUD_MULAW)
+    line.append(SILENT_MULAW)  # a pause within the line is part of it, but not speech
+    line.append(LOUD_MULAW)
+
+    assert (line.seconds, line.speech_seconds) == (pytest.approx(0.06), pytest.approx(0.04))
+    line.clear()
+    assert line.speech_seconds == 0
+
+
+def test_barge_in_replies_use_the_lowest_reasoning_effort():
+    assert realtime_session_config("x")["reasoning"] == {"effort": "minimal"}
+
+
+@pytest.mark.asyncio
 async def test_repeated_untranscribed_agent_lines_fail_the_call(tmp_path, monkeypatch):
     monkeypatch.setattr(cascade_simulator, "TURN_SETTLE_SECONDS", 0)
     monkeypatch.setattr(cascade_simulator, "POLL_SECONDS", 0)
@@ -731,7 +1789,13 @@ async def test_repeated_untranscribed_agent_lines_fail_the_call(tmp_path, monkey
     simulator._audio_interface = bridge
     simulator._request_commit = MagicMock()
     simulator.event_logger = MagicMock()
-    simulator._collect_heard_text = AsyncMock(return_value="")
+
+    async def untranscribed_speech(committed_at):
+        for _ in range(10):  # 0.2s of speech-level audio heard, but no words transcribed
+            simulator._line_audio.append(LOUD_MULAW)
+        return ""
+
+    simulator._collect_heard_text = untranscribed_speech
     turns: list[str | None] = []
 
     async def take_turn(text):
@@ -749,28 +1813,109 @@ async def test_repeated_untranscribed_agent_lines_fail_the_call(tmp_path, monkey
 
 
 @pytest.mark.asyncio
-async def test_decision_input_carries_goal_history_and_the_line_in_progress(monkeypatch):
-    monkeypatch.setenv("OPENAI_API_KEY", "test-key")
-    requests: list[dict] = []
+async def test_agent_audio_with_nothing_audible_said_gets_no_reply_or_repeat_request(tmp_path, monkeypatch):
+    monkeypatch.setattr(cascade_simulator, "TURN_SETTLE_SECONDS", 0)
+    monkeypatch.setattr(cascade_simulator, "POLL_SECONDS", 0)
+    simulator = _simulator(tmp_path)
+    bridge = _bridge(assistant_audio_starts=0, assistant_audio_ended_at=None)
+    bridge.is_caller_playing.return_value = False
+    simulator._audio_interface = bridge
+    simulator._request_commit = MagicMock()
+    simulator.event_logger = MagicMock()
+
+    async def burst(committed_at):
+        simulator._line_audio.append(LOUD_MULAW)  # 20ms above the silence level: a click, not a word
+        simulator._line_audio.append(SILENT_MULAW)
+        simulator._conversation_done.set()
+        return ""
+
+    simulator._collect_heard_text = burst
+    simulator._take_turn = AsyncMock()
+    bridge.is_assistant_playing.side_effect = [True, *[False] * 1000]
+
+    await asyncio.wait_for(simulator._run_turns(), timeout=1)
+
+    simulator._take_turn.assert_not_awaited()
+    assert simulator._history == []
+    simulator.event_logger.log_event.assert_called_once_with("agent_non_speech_audio", {"speech_seconds": 0.02})
+
+
+def _decisions(requests: list[dict], noul: float = 0.2) -> httpx.AsyncClient:
+    """A Decisions API stand-in answering every request's question with ``noul``."""
 
     def answer(request: httpx.Request) -> httpx.Response:
-        requests.append(json.loads(request.content))
-        choice = {"choice": "keep_listening", "probabilities": [{"value": "interrupt", "probability": 0.2}]}
-        return httpx.Response(200, json={"answers": [choice]})
+        requests.append({"headers": dict(request.headers), "body": json.loads(request.content)})
+        return httpx.Response(
+            200, json={"answers": {"interrupt": {"type": "noul", "noul": noul, "confidence": max(noul, 1 - noul)}}}
+        )
 
-    interruptor = DecisionsInterruptor("gpt-test-decider")
-    interruptor._client = httpx.AsyncClient(base_url="https://api.test", transport=httpx.MockTransport(answer))
+    return httpx.AsyncClient(base_url="https://api.test", transport=httpx.MockTransport(answer))
+
+
+@pytest.mark.asyncio
+async def test_decision_input_carries_goal_history_and_the_line_audio():
+    requests: list[dict] = []
+    interruptor = DecisionsInterruptor("gemini-test-decision")
+    interruptor._client = _decisions(requests, noul=0.2)
     history = [{"role": "assistant", "content": "How can I help?"}, {"role": "user", "content": "Reset my password."}]
 
-    assert await interruptor.decide("GOAL: reset", history, "Sure, can I get your") == ("keep_listening", 0.2)
+    assert await interruptor.decide("GOAL: reset", history, b"RIFFline") == ("keep_listening", 0.2)
 
-    [body] = requests
-    assert body["model"] == "gpt-test-decider"
-    assert body["input"] == (
-        "<user_goal>\nGOAL: reset\n</user_goal>\n\n"
+    [request] = requests
+    body = request["body"]
+    assert body["model"] == "gemini-test-decision"
+    text, audio = body["input"]
+    assert text == {
+        "type": "text",
+        "text": "<user_goal>\nGOAL: reset\n</user_goal>\n\n"
         "<conversation>\nAgent: How can I help?\nCaller: Reset my password.\n</conversation>\n\n"
-        "Agent (speaking now): Sure, can I get your"
+        "Agent (speaking now, audio):\n",
+    }
+    assert audio == {"type": "audio", "data": base64.b64encode(b"RIFFline").decode(), "mime_type": "audio/wav"}
+
+
+@pytest.mark.asyncio
+async def test_decision_asks_one_yes_no_question_and_reads_its_probability():
+    requests: list[dict] = []
+    interruptor = DecisionsInterruptor("gemini-test-decision")
+    interruptor._client = _decisions(requests, noul=0.9)
+
+    assert await interruptor.decide("goal", [], b"RIFF") == ("interrupt", 0.9)
+
+    [question] = requests[0]["body"]["questions"].values()
+    assert question["type"] == "noul"
+    assert set(question["criteria"]) == {"true_description", "false_description"}
+    assert "transcript" not in question["instructions"].lower()  # it hears audio, so no STT errors to allow for
+
+
+def test_decisions_use_the_gemini_api_key(monkeypatch):
+    monkeypatch.delenv("GEMINI_API_KEY", raising=False)
+    monkeypatch.setenv("GOOGLE_API_KEY", "google-key")
+    assert DecisionsInterruptor("gemini-test-decision")._client.headers["x-goog-api-key"] == "google-key"
+
+    monkeypatch.setenv("GEMINI_API_KEY", "gemini-key")
+    assert DecisionsInterruptor("gemini-test-decision")._client.headers["x-goog-api-key"] == "gemini-key"
+
+
+@pytest.mark.asyncio
+async def test_decision_error_is_raised_with_its_message():
+    interruptor = DecisionsInterruptor("gemini-test-decision")
+    interruptor._client = httpx.AsyncClient(
+        base_url="https://api.test",
+        transport=httpx.MockTransport(lambda _: httpx.Response(400, json={"error": {"code": "safety"}})),
     )
+
+    with pytest.raises(RuntimeError, match="400.*safety"):
+        await interruptor.decide("goal", [], b"RIFF")
+
+
+def test_config_requires_a_gemini_key_only_for_interruptions(monkeypatch):
+    monkeypatch.delenv("GOOGLE_API_KEY")
+    monkeypatch.delenv("GEMINI_API_KEY", raising=False)
+
+    with pytest.raises(ValidationError, match="GEMINI_API_KEY or GOOGLE_API_KEY"):
+        CascadeSimulatorConfig(model="gpt-test")
+    assert CascadeSimulatorConfig(model="gpt-test", interruptions=False)
 
 
 @pytest.mark.asyncio
@@ -789,65 +1934,111 @@ async def test_talked_over_tail_of_the_interrupted_line_gets_no_second_reply(tmp
         # The agent's line runs on under the barge-in, then stops before the caller finishes.
         simulator._turn_active = True
         await asyncio.sleep(0.01)
-        simulator._stt.partial = "and what"
         bridge.is_assistant_playing.return_value = False
         await asyncio.sleep(0.01)
+        await simulator._record_talked_over_tail(starts=0)
         simulator._turn_active = False
-        simulator._record_talked_over_tail(starts=0)
         await asyncio.sleep(0.01)
         simulator._conversation_done.set()
 
     simulator._history = [{"role": "user", "content": "Sorry— It's 4471."}]
+    simulator._line_audio.append(LOUD_MULAW)
+    _finals(simulator, "and what")
     await asyncio.gather(simulator._run_turns(), barge_in())
 
     simulator._take_turn.assert_not_called()  # before, an empty final here read as an inaudible line
     simulator.event_logger.log_event.assert_called_with("barge_in_tail", {"text": "and what"})
-    assert simulator._stt.heard_text() == ""
+    assert simulator._stt.take() == ""
+    assert simulator._line_audio.seconds == 0
     # Heard, so it is in history after the barge-in, but not answered.
     assert simulator._history[-1] == {"role": "assistant", "content": "and what"}
 
 
-def test_agent_speech_after_a_barge_in_is_kept_when_it_is_a_new_line(tmp_path):
+@pytest.mark.asyncio
+async def test_agent_speech_after_a_barge_in_is_kept_when_it_is_a_new_line(tmp_path):
     simulator = _simulator(tmp_path)
     simulator._audio_interface = _bridge(assistant_audio_starts=1)
     simulator._audio_interface.is_assistant_playing.return_value = False
     simulator.event_logger = MagicMock()
-    simulator._stt.partial = "Yes, your identity is confirmed."
+    simulator._stt._on_committed({"text": "Yes, your identity is confirmed."})
+    simulator._line_audio.append(LOUD_MULAW)
 
-    simulator._record_talked_over_tail(starts=0)  # the agent answered the barge-in within it
+    await simulator._record_talked_over_tail(starts=0)  # the agent answered the barge-in within it
 
-    assert simulator._stt.heard_text() == "Yes, your identity is confirmed."
+    assert simulator._stt.take() == "Yes, your identity is confirmed."
+    assert simulator._line_audio.seconds > 0  # the next decision still hears it
     assert simulator._tails_recorded == 0
     assert simulator._history == []  # left for a regular turn, which replies to it
 
 
+class _Polls:
+    """Drives ``_watch_for_interruptions`` one poll at a time, recording the polls that requested a decision."""
+
+    def __init__(self, simulator: CascadeUserSimulator, on_decide=None) -> None:
+        self.count = 0
+        self.asked: list[int] = []
+        self.lines: list[bytes] = []
+        self._ticks: asyncio.Queue[None] = asyncio.Queue()
+        simulator._wait_for_poll = self._ticks.get
+
+        async def decide(goal, line_wav, line_seconds, barge_in):
+            self.asked.append(self.count)
+            self.lines.append(line_wav)
+            if on_decide is not None:
+                on_decide()
+
+        simulator._decide = decide
+        self._watcher = asyncio.create_task(simulator._watch_for_interruptions())
+
+    async def run(self, polls: int = 1) -> None:
+        for _ in range(polls):
+            self.count += 1
+            self._ticks.put_nowait(None)
+            for _ in range(3):
+                await asyncio.sleep(0)
+
+    def stop(self) -> None:
+        self._watcher.cancel()
+
+
+def _poll_config(**kwargs) -> CascadeSimulatorConfig:
+    return CascadeSimulatorConfig(model="gpt-test", interruption_poll_seconds=1.0, **kwargs)
+
+
 @pytest.mark.asyncio
-async def test_no_decision_is_requested_for_the_first_updates_of_an_agent_turn(tmp_path):
+async def test_no_decision_is_requested_for_the_first_seconds_of_an_agent_turn(tmp_path):
     simulator = _simulator(tmp_path)
-    simulator.simulator_config = CascadeSimulatorConfig(
-        model="gpt-test", interruption_first_turn=0, interruption_min_updates=2
-    )
+    simulator.simulator_config = _poll_config(interruption_first_turn=0, interruption_min_seconds=2.0)
     simulator._can_interrupt = MagicMock(return_value=True)
-    asked: list[str] = []
+    polls = _Polls(simulator)
 
-    async def decide(goal, heard, barge_in):
-        asked.append(heard)
-
-    simulator._decide = decide
-    watcher = asyncio.create_task(simulator._watch_for_interruptions())
-    for partial in ["Can", "Can I", "Can I get"]:
-        simulator._stt.partial = partial
-        simulator._stt.updated.set()
-        await asyncio.sleep(0)
-        await asyncio.sleep(0)
+    await polls.run(3)
     simulator._caller_turns += 1  # a new agent turn starts the count over
-    simulator._stt.partial = "Thanks"
-    simulator._stt.updated.set()
-    await asyncio.sleep(0)
-    await asyncio.sleep(0)
-    watcher.cancel()
+    await polls.run(1)
+    polls.stop()
 
-    assert asked == ["Can I get"]
+    assert polls.asked == [3]
+
+
+@pytest.mark.asyncio
+async def test_each_decision_hears_the_line_so_far_and_quiet_polls_do_not_count(tmp_path):
+    simulator = _simulator(tmp_path)
+    simulator.simulator_config = _poll_config(interruption_first_turn=0, interruption_min_seconds=1.0)
+    can_interrupt = MagicMock(return_value=True)
+    simulator._can_interrupt = can_interrupt
+    polls = _Polls(simulator)
+
+    can_interrupt.return_value = False  # the agent is not speaking: no speech heard, no decision
+    await polls.run(3)
+    can_interrupt.return_value = True
+    simulator._line_audio.append(LOUD_MULAW)
+    await polls.run(2)
+    simulator._line_audio.append(LOUD_MULAW)
+    await polls.run(1)
+    polls.stop()
+
+    assert polls.asked == [5, 6]
+    assert [len(_wav_samples(line)) for line in polls.lines] == [160, 320]
 
 
 @pytest.mark.asyncio
@@ -866,89 +2057,73 @@ async def test_no_decision_or_barge_in_after_the_caller_hangs_up(tmp_path):
 
 
 @pytest.mark.asyncio
-async def test_barge_in_llm_is_warmed_once_as_barge_ins_become_possible(tmp_path, monkeypatch):
-    simulator = _simulator(tmp_path)
-    simulator.simulator_config = CascadeSimulatorConfig(
-        model="gpt-test", interruption_first_turn=0, interruption_min_updates=1
-    )
-    simulator._can_interrupt = MagicMock(return_value=True)
-    simulator._decide = AsyncMock()
-    acompletion = AsyncMock()
-    monkeypatch.setattr(cascade_simulator.router, "get", lambda: SimpleNamespace(acompletion=acompletion))
-
-    watcher = asyncio.create_task(simulator._watch_for_interruptions())
-    for partial in ["Can", "Can I", "Can I get"]:
-        simulator._stt.partial = partial
-        simulator._stt.updated.set()
-        await asyncio.sleep(0)
-        await asyncio.sleep(0)
-    watcher.cancel()
-
-    acompletion.assert_awaited_once()
-    assert acompletion.await_args.kwargs["max_tokens"] == 1
-
-
-async def _updates(simulator, partials: list[str]) -> None:
-    for partial in partials:
-        simulator._stt.partial = partial
-        simulator._stt.updated.set()
-        await asyncio.sleep(0)
-        await asyncio.sleep(0)
-
-
-@pytest.mark.asyncio
 async def test_no_decision_is_requested_before_the_first_interruptible_agent_turn(tmp_path):
     simulator = _simulator(tmp_path)
-    simulator.simulator_config = CascadeSimulatorConfig(
-        model="gpt-test", interruption_first_turn=2, interruption_min_updates=0
-    )
+    simulator.simulator_config = _poll_config(interruption_first_turn=2, interruption_min_seconds=0)
     simulator._can_interrupt = MagicMock(return_value=True)
-    asked: list[str] = []
+    polls = _Polls(simulator)
 
-    async def decide(goal, heard, barge_in):
-        asked.append(heard)
-
-    simulator._decide = decide
-    watcher = asyncio.create_task(simulator._watch_for_interruptions())
-    for turn, partial in enumerate(["Hello", "Sure", "Your flight"]):
+    for turn in range(3):
         simulator._caller_turns = turn
-        await _updates(simulator, [partial])
-    watcher.cancel()
+        await polls.run(1)
+    polls.stop()
 
-    assert asked == ["Your flight"]
+    assert polls.asked == [3]
 
 
 @pytest.mark.asyncio
 async def test_decisions_pause_for_the_cooldown_after_a_barge_in_and_stop_at_the_cap(tmp_path):
     simulator = _simulator(tmp_path)
-    simulator.simulator_config = CascadeSimulatorConfig(
-        model="gpt-test",
+    simulator.simulator_config = _poll_config(
         interruption_first_turn=0,
-        interruption_min_updates=0,
-        interruption_cooldown_updates=2,
+        interruption_min_seconds=0,
+        interruption_cooldown_seconds=2.0,
         interruption_max_per_call=2,
     )
     simulator._can_interrupt = MagicMock(return_value=True)
-    asked: list[str] = []
 
-    async def decide(goal, heard, barge_in):
-        asked.append(heard)
+    def barge_in() -> None:
         simulator._barge_in_count += 1  # every decision here fires a barge-in
 
-    simulator._decide = decide
-    watcher = asyncio.create_task(simulator._watch_for_interruptions())
-    await _updates(simulator, ["a", "a b", "a b c", "a b c d", "a b c d e", "a b c d e f", "a b c d e f g"])
-    watcher.cancel()
+    polls = _Polls(simulator, on_decide=barge_in)
+    await polls.run(7)
+    polls.stop()
 
-    # "a" fires; two updates of cooldown; "a b c d" fires and reaches the cap.
-    assert asked == ["a", "a b c d"]
+    # Poll 1 fires; two seconds of cooldown; poll 4 fires and reaches the cap.
+    assert polls.asked == [1, 4]
 
 
-def test_config_defaults_to_openai_stt():
+@pytest.mark.asyncio
+async def test_one_decision_is_in_flight_at_a_time_and_the_next_hears_the_line_since(tmp_path):
+    simulator = _simulator(tmp_path)
+    simulator.simulator_config = _poll_config(interruption_first_turn=0, interruption_min_seconds=0)
+    simulator._can_interrupt = MagicMock(return_value=True)
+    answer = asyncio.Event()
+    polls = _Polls(simulator)
+    record = simulator._decide
+
+    async def slow_decide(goal, line_wav, line_seconds, barge_in):
+        await record(goal, line_wav, line_seconds, barge_in)
+        await answer.wait()
+
+    simulator._decide = slow_decide
+    simulator._line_audio.append(LOUD_MULAW)
+    await polls.run(3)  # polls 2 and 3 land while the first decision is still out
+    simulator._line_audio.append(LOUD_MULAW)
+    answer.set()
+    await asyncio.sleep(0)
+    await polls.run(1)
+    polls.stop()
+
+    assert polls.asked == [1, 4]
+    assert [len(_wav_samples(line)) for line in polls.lines] == [160, 320]
+
+
+def test_config_defaults_to_elevenlabs_stt():
     config = CascadeSimulatorConfig(model="gpt-test")
 
-    assert (config.stt, config.stt_model) == ("openai", "gpt-live-transcribe")
-    assert CascadeSimulatorConfig(model="gpt-test", stt="elevenlabs").stt_model == "scribe_v2_realtime"
+    assert (config.stt, config.stt_model) == ("elevenlabs", "scribe_v2_realtime")
+    assert CascadeSimulatorConfig(model="gpt-test", stt="openai").stt_model == "gpt-live-transcribe"
 
 
 def _delta(item: str, text: str) -> dict:
@@ -964,7 +2139,7 @@ def _completed(item: str, text: str) -> dict:
 
 
 @pytest.mark.asyncio
-async def test_openai_stt_accumulates_deltas_and_waits_for_every_commit():
+async def test_openai_stt_ignores_deltas_and_waits_for_every_commit():
     stt = OpenAIStreamingSTT("gpt-live-transcribe", api_key="x")
     stt.expect_commit()
     stt.expect_commit()
@@ -973,29 +2148,59 @@ async def test_openai_stt_accumulates_deltas_and_waits_for_every_commit():
 
     stt._on_event(_delta("a", " One"))
     stt._on_event(_delta("a", " moment."))
-    assert stt.heard_text() == "One moment."
     stt._on_event(_completed("a", "One moment."))
     stt._on_event(_delta("b", " I found"))
     assert not stt.committed_event.is_set()
-    assert stt.heard_text() == "One moment. I found"
+    assert stt._segments == {"a": "One moment.", "b": None}  # only finals, never a delta
     stt._on_event(_completed("b", "I found it."))
 
     assert stt.committed_event.is_set()
     assert stt.take() == "One moment. I found it."
 
 
+class _FakeTranscriptionSocket:
+    """An OpenAI transcription websocket that accepts the session as soon as it is configured."""
+
+    def __init__(self) -> None:
+        self._incoming: asyncio.Queue = asyncio.Queue()
+
+    async def send(self, data: str) -> None:
+        if json.loads(data)["type"] == "session.update":
+            self._incoming.put_nowait(json.dumps({"type": "session.updated"}))
+
+    def __aiter__(self):
+        return self
+
+    async def __anext__(self) -> str:
+        return await self._incoming.get()
+
+    async def close(self) -> None:
+        pass
+
+
 @pytest.mark.asyncio
-async def test_openai_stt_drops_late_deltas_and_final_of_a_taken_segment():
+async def test_openai_stt_retries_a_handshake_that_times_out(monkeypatch):
+    monkeypatch.setattr("eva.user_simulator.cascade.stt.OPENAI_CONNECT_RETRY_DELAY_SECONDS", 0)
+    socket = _FakeTranscriptionSocket()
+    connect = AsyncMock(side_effect=[TimeoutError("timed out during opening handshake"), socket])
+    monkeypatch.setattr("eva.user_simulator.cascade.stt.websockets.connect", connect)
     stt = OpenAIStreamingSTT("gpt-live-transcribe", api_key="x")
-    stt._on_event(_delta("a", " Can I get"))
-    stt.expect_commit()
 
-    assert stt.take(include_partial=True) == "Can I get"
-    stt._on_event(_acked("a"))
-    stt._on_event(_delta("a", " your"))
-    stt._on_event(_completed("a", "Can I get your"))
+    await stt.start()
 
-    assert stt.heard_text() == ""
+    assert connect.await_count == 2 and stt.error is None
+    await stt.stop()
+
+
+@pytest.mark.asyncio
+async def test_openai_stt_gives_up_after_its_connect_attempts(monkeypatch):
+    monkeypatch.setattr("eva.user_simulator.cascade.stt.OPENAI_CONNECT_RETRY_DELAY_SECONDS", 0)
+    connect = AsyncMock(side_effect=TimeoutError("timed out during opening handshake"))
+    monkeypatch.setattr("eva.user_simulator.cascade.stt.websockets.connect", connect)
+
+    with pytest.raises(TimeoutError):
+        await OpenAIStreamingSTT("gpt-live-transcribe", api_key="x").start()
+    assert connect.await_count == 3
 
 
 @pytest.mark.asyncio
@@ -1017,7 +2222,7 @@ async def test_interrupt_is_rejected_when_the_decision_is_too_slow(tmp_path):
     simulator = _simulator(tmp_path)
     delay = 0.3
 
-    async def decide(goal: str, history: list, heard: str) -> tuple[str, float]:
+    async def decide(goal: str, history: list, line_wav: bytes) -> tuple[str, float]:
         await asyncio.sleep(delay)
         return "interrupt", 0.9
 
@@ -1026,43 +2231,43 @@ async def test_interrupt_is_rejected_when_the_decision_is_too_slow(tmp_path):
     simulator._audio_interface.is_assistant_playing.return_value = True
     simulator._audio_interface.is_caller_playing.return_value = False
     simulator._interrupt = AsyncMock()
+    _ready_replier(simulator)
     simulator.simulator_config = CascadeSimulatorConfig(model="gpt-test", interruption_max_decision_ms=150)
 
-    await simulator._decide("goal", "Can I get your", _trigger())  # a >=300ms decision > 150ms
+    await simulator._decide("goal", b"wav", 1.0, _trigger())  # a >=300ms decision > 150ms
     simulator._interrupt.assert_not_called()
 
     delay = 0.0
-    await simulator._decide("goal", "Can I get your", _trigger())
+    await simulator._decide("goal", b"wav", 1.0, _trigger())
     simulator._interrupt.assert_awaited_once()
 
 
 @pytest.mark.asyncio
 async def test_openai_stt_matches_out_of_order_finals_by_item():
     stt = OpenAIStreamingSTT("gpt-live-transcribe", api_key="x")
-    stt._on_event(_delta("a", " Can I get"))
     stt.expect_commit()
     stt._on_event(_acked("a"))
-    assert stt.take(include_partial=True) == "Can I get"
     stt.expect_commit()
     stt._on_event(_acked("b"))
 
-    stt._on_event(_completed("b", "your name?"))  # the fresh segment's final arrives first
+    stt._on_event(_completed("b", "your name?"))  # the later segment's final arrives first
+    assert not stt.committed_event.is_set()
     stt._on_event(_completed("a", "Can I get"))
 
     assert stt.committed_event.is_set()
-    assert stt.take() == "your name?"
+    assert stt.take() == "Can I get your name?"  # in commit order, not arrival order
 
 
 def test_config_rejects_an_elevenlabs_model_on_openai():
     with pytest.raises(ValidationError, match="ElevenLabs model"):
-        CascadeSimulatorConfig(model="gpt-test", stt_model="scribe_v2_realtime")
+        CascadeSimulatorConfig(model="gpt-test", stt="openai", stt_model="scribe_v2_realtime")
 
 
 @pytest.mark.asyncio
 async def test_forced_interrupt_fires_even_when_the_decision_is_slow(tmp_path):
     simulator = _simulator(tmp_path)
 
-    async def decide(goal: str, history: list, heard: str) -> tuple[str, float]:
+    async def decide(goal: str, history: list, line_wav: bytes) -> tuple[str, float]:
         await asyncio.sleep(0.3)
         return "continue", 0.1
 
@@ -1071,19 +2276,20 @@ async def test_forced_interrupt_fires_even_when_the_decision_is_slow(tmp_path):
     simulator._audio_interface.is_assistant_playing.return_value = True
     simulator._audio_interface.is_caller_playing.return_value = False
     simulator._interrupt = AsyncMock()
+    _ready_replier(simulator)
     simulator.simulator_config = CascadeSimulatorConfig(model="gpt-test", interruption_max_decision_ms=150)
     trigger = _trigger()
     trigger.forced = True
 
-    await simulator._decide("goal", "Can I get your", trigger)
+    await simulator._decide("goal", b"wav", 1.0, trigger)
     simulator._interrupt.assert_awaited_once()
 
 
-def _sound(name: str = "back_channel", *, updates: int = 60, phrase: str = "Mhm.") -> Sound:
-    """A rendered sound; 60 updates is the top of the ramp (P = 0.5)."""
+def _sound(name: str = "back_channel", *, heard: float = 30.0, phrase: str = "Mhm.") -> Sound:
+    """A rendered sound; 30s heard is the top of the default 60s ramp (P = 0.5)."""
     cache = PhraseCache([])
     cache.entries = [(phrase, LOUD_PCM)]
-    return Sound(name, cache, updates=updates)
+    return Sound(name, cache, heard_seconds=heard)
 
 
 def _sound_simulator(tmp_path, monkeypatch, choice: str = "keep_listening", *sounds: Sound) -> CascadeUserSimulator:
@@ -1097,6 +2303,7 @@ def _sound_simulator(tmp_path, monkeypatch, choice: str = "keep_listening", *sou
     bridge.play_back_channel = AsyncMock(return_value=(100.0, 100.4))
     simulator._audio_interface = bridge
     simulator.event_logger = MagicMock()
+    _ready_replier(simulator)
     return simulator
 
 
@@ -1104,8 +2311,10 @@ def _sound_simulator(tmp_path, monkeypatch, choice: str = "keep_listening", *sou
 async def test_sound_is_played_and_tracked_where_it_landed(tmp_path, monkeypatch):
     simulator = _sound_simulator(tmp_path, monkeypatch)
     simulator._caller_turns = 3
+    for _ in range(100):  # 2s of the agent's line
+        simulator._line_audio.append(LOUD_MULAW)
 
-    await simulator._decide("goal", "Your confirmation number is", _trigger())
+    await simulator._decide("goal", b"wav", 1.0, _trigger())
 
     simulator._audio_interface.play_back_channel.assert_awaited_once_with(LOUD_PCM)
     [back_channel] = simulator.back_channels
@@ -1113,13 +2322,13 @@ async def test_sound_is_played_and_tracked_where_it_landed(tmp_path, monkeypatch
         "sound": "back_channel",
         "phrase": "Mhm.",
         "agent_turn": 3,
-        "heard": "Your confirmation number is",
+        "heard_seconds": pytest.approx(2.0),
         "timestamp_ms": 100_000,
         "duration_ms": pytest.approx(400.0),
     }
     event_types = [call.args[0] for call in simulator.event_logger.log_event.call_args_list]
     assert "back_channel" in event_types
-    assert simulator._sounds[0].updates == 0  # its chance starts over
+    assert simulator._sounds[0].heard_seconds == 0  # its chance starts over
     assert simulator._sound_playing is False
 
 
@@ -1128,7 +2337,7 @@ async def test_sound_is_not_a_turn_or_a_barge_in(tmp_path, monkeypatch):
     simulator = _sound_simulator(tmp_path, monkeypatch)
     simulator._history = [{"role": "assistant", "content": "Hi."}]
 
-    await simulator._decide("goal", "Your confirmation number is", _trigger())
+    await simulator._decide("goal", b"wav", 1.0, _trigger())
 
     assert simulator._history == [{"role": "assistant", "content": "Hi."}]
     assert simulator._barge_in_count == 0
@@ -1138,25 +2347,25 @@ async def test_sound_is_not_a_turn_or_a_barge_in(tmp_path, monkeypatch):
     simulator._audio_interface.notify_user_utterance_complete.assert_not_called()
 
 
-@pytest.mark.parametrize(("updates", "plays"), [(0, False), (49, False), (50, True), (500, True)])
+@pytest.mark.parametrize(("heard", "plays"), [(0, False), (11.9, False), (12, True), (120, True)])
 @pytest.mark.asyncio
-async def test_sound_needs_its_minimum_probability(tmp_path, monkeypatch, updates, plays):
-    simulator = _sound_simulator(tmp_path, monkeypatch, "keep_listening", _sound(updates=updates))
+async def test_sound_needs_its_minimum_probability(tmp_path, monkeypatch, heard, plays):
+    simulator = _sound_simulator(tmp_path, monkeypatch, "keep_listening", _sound(heard=heard))
 
-    await simulator._decide("goal", "Your confirmation number is", _trigger())
+    await simulator._decide("goal", b"wav", 1.0, _trigger())
 
     assert simulator._audio_interface.play_back_channel.await_count == int(plays)
 
 
 @pytest.mark.parametrize(
-    ("updates", "roll", "plays"), [(75, 0.29, True), (75, 0.31, False), (500, 0.49, True), (500, 0.51, False)]
+    ("heard", "roll", "plays"), [(18, 0.29, True), (18, 0.31, False), (120, 0.49, True), (120, 0.51, False)]
 )
 @pytest.mark.asyncio
-async def test_sound_chance_climbs_with_updates_and_is_capped(tmp_path, monkeypatch, updates, roll, plays):
-    simulator = _sound_simulator(tmp_path, monkeypatch, "keep_listening", _sound(updates=updates))
+async def test_sound_chance_climbs_with_speech_heard_and_is_capped(tmp_path, monkeypatch, heard, roll, plays):
+    simulator = _sound_simulator(tmp_path, monkeypatch, "keep_listening", _sound(heard=heard))
     monkeypatch.setattr(cascade_simulator.random, "random", lambda: roll)
 
-    await simulator._decide("goal", "Your confirmation number is", _trigger())
+    await simulator._decide("goal", b"wav", 1.0, _trigger())
 
     assert simulator._audio_interface.play_back_channel.await_count == int(plays)
 
@@ -1165,8 +2374,8 @@ async def test_sound_chance_climbs_with_updates_and_is_capped(tmp_path, monkeypa
 async def test_sound_starts_over_once_played(tmp_path, monkeypatch):
     simulator = _sound_simulator(tmp_path, monkeypatch)
 
-    await simulator._decide("goal", "one", _trigger())
-    await simulator._decide("goal", "two", _trigger())  # no updates since: no chance
+    await simulator._decide("goal", b"wav", 1.0, _trigger())
+    await simulator._decide("goal", b"wav", 1.0, _trigger())  # no speech heard since: no chance
 
     assert len(simulator.back_channels) == 1
 
@@ -1176,7 +2385,7 @@ async def test_no_sound_while_the_caller_is_speaking(tmp_path, monkeypatch):
     simulator = _sound_simulator(tmp_path, monkeypatch)
     simulator._audio_interface.is_caller_playing.return_value = True
 
-    await simulator._decide("goal", "Your confirmation number is", _trigger())
+    await simulator._decide("goal", b"wav", 1.0, _trigger())
 
     simulator._audio_interface.play_back_channel.assert_not_awaited()
     assert simulator.back_channels == []
@@ -1187,7 +2396,7 @@ async def test_sound_that_is_not_rendered_is_not_played(tmp_path, monkeypatch):
     simulator = _sound_simulator(tmp_path, monkeypatch)
     simulator._sounds[0].cache.entries = []
 
-    await simulator._decide("goal", "Your confirmation number is", _trigger())
+    await simulator._decide("goal", b"wav", 1.0, _trigger())
 
     simulator._audio_interface.play_back_channel.assert_not_awaited()
 
@@ -1197,10 +2406,10 @@ async def test_sounds_are_exclusive_and_earlier_ones_roll_first(tmp_path, monkey
     first, second = _sound("cough", phrase="cough"), _sound("back_channel")
     simulator = _sound_simulator(tmp_path, monkeypatch, "keep_listening", first, second)
 
-    await simulator._decide("goal", "one", _trigger())
+    await simulator._decide("goal", b"wav", 1.0, _trigger())
 
     assert [b.sound for b in simulator.back_channels] == ["cough"]
-    assert (first.updates, second.updates) == (0, 60)  # only the one that played starts over
+    assert (first.heard_seconds, second.heard_seconds) == (0, 30)  # only the one that played starts over
 
 
 @pytest.mark.asyncio
@@ -1208,7 +2417,7 @@ async def test_no_second_sound_while_one_is_playing(tmp_path, monkeypatch):
     simulator = _sound_simulator(tmp_path, monkeypatch, "keep_listening", _sound("cough"), _sound("back_channel"))
     simulator._sound_playing = True
 
-    await simulator._decide("goal", "one", _trigger())
+    await simulator._decide("goal", b"wav", 1.0, _trigger())
 
     simulator._audio_interface.play_back_channel.assert_not_awaited()
 
@@ -1219,39 +2428,23 @@ async def test_interrupt_verdict_wins_over_a_due_sound(tmp_path, monkeypatch):
     simulator._interruptor.decide = AsyncMock(return_value=("interrupt", 0.95))
     simulator._interrupt = AsyncMock()
 
-    await simulator._decide("goal", "Your name is Bob", _trigger())
+    await simulator._decide("goal", b"wav", 1.0, _trigger())
 
     simulator._interrupt.assert_awaited_once()
     simulator._audio_interface.play_back_channel.assert_not_awaited()
-    assert simulator._sounds[0].updates == 60
+    assert simulator._sounds[0].heard_seconds == 30
 
 
 @pytest.mark.asyncio
 async def test_interrupt_verdict_below_the_minimum_probability_does_not_fire(tmp_path, monkeypatch):
-    simulator = _sound_simulator(tmp_path, monkeypatch, "interrupt", _sound(updates=0))
-    simulator._interruptor.decide = AsyncMock(return_value=("interrupt", 0.6))
+    simulator = _sound_simulator(tmp_path, monkeypatch, "interrupt", _sound(heard=0))
+    below = simulator.simulator_config.interruption_min_probability - 0.05
+    simulator._interruptor.decide = AsyncMock(return_value=("interrupt", below))
     simulator._interrupt = AsyncMock()
 
-    await simulator._decide("goal", "Your name is Bob", _trigger())
+    await simulator._decide("goal", b"wav", 1.0, _trigger())
 
     simulator._interrupt.assert_not_awaited()
-
-
-@pytest.mark.asyncio
-async def test_decision_offers_only_interrupt_and_keep_listening():
-    requests: list[dict] = []
-
-    def answer(request: httpx.Request) -> httpx.Response:
-        requests.append(json.loads(request.content))
-        return httpx.Response(200, json={"answers": [{"choice": "keep_listening", "probabilities": []}]})
-
-    interruptor = DecisionsInterruptor("gpt-test-decider")
-    interruptor._client = httpx.AsyncClient(base_url="https://api.test", transport=httpx.MockTransport(answer))
-
-    await interruptor.decide("goal", [], "Hello")
-
-    values = [choice["value"] for choice in requests[0]["questions"][0]["choices"]]
-    assert values == ["interrupt", "keep_listening"]
 
 
 def _write_wav(path: Path, *, rate: int = TTS_SAMPLE_RATE, channels: int = 1, seconds: float = 0.1) -> None:
