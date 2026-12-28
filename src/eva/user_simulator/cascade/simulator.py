@@ -78,10 +78,6 @@ DECISION_AUDIO_SECONDS = 60.0
 mu-law: median ~0.5s for 30s, ~0.8s for 60s, ~1.2s for 90s), and a slow decision does not fire
 (interruption_max_decision_ms); the barge-in reply still hears the whole line."""
 
-PAUSE_CHECK_SECONDS = 0.05
-"""With pause-paced decisions, how often the watch checks the line for a pause between polls (the line
-audio grows every 20ms bridge tick)."""
-
 SOUND_PLAY_MARGIN_SECONDS = 0.5
 """Slack past a sound's own length before giving up on it: one that never finishes means the send
 loop has stopped, and the caller counts as speaking (blocking barge-ins and turns) until it is given up."""
@@ -251,10 +247,6 @@ class CascadeUserSimulator(AbstractUserSimulator):
             if simulator_config.interruptions
             else None
         )
-        self._next_poll_at: float | None = None
-        """With pause-paced decisions, when the next regular poll is due (a pause can wake the watch before)."""
-        self._paused_at_speech: int | None = None
-        """The line's speech bytes at the last pause that woke the watch: one wake per pause."""
         gender = self.caller_gender
         self._opener_phrases = PhraseCache.from_bank(OPENER_SOUND, language, gender)
         self._sounds = [
@@ -734,16 +726,10 @@ class CascadeUserSimulator(AbstractUserSimulator):
         The decision connection is warmed (in the background) as the first line that can be interrupted
         starts, ``interruption_min_seconds`` before its first decision, rather than at the start of the
         call, where it would have gone idle by then.
-
-        Pause-paced (``interruption_pause_seconds`` set), a pause in the agent's speech also wakes the watch
-        between polls and requests a decision right away, since a reason to cut in is a clause the agent has
-        finished; a regular poll then requests one only after ``interruption_pause_fallback_seconds`` without
-        one. Only polls count speech and roll sounds, so their cadence is unchanged.
         """
         config = self.simulator_config
         goal = self._decision_goal()
         poll = config.interruption_poll_seconds
-        paced = config.interruption_pause_seconds is not None
         decisions: set[asyncio.Task] = set()
         """Decision, sound, and warm-up tasks, cancelled when the watch ends."""
         deciding: asyncio.Task | None = None
@@ -751,36 +737,32 @@ class CascadeUserSimulator(AbstractUserSimulator):
         fired, since_barge_in = 0, 0.0
         decided_speech: int | None = None
         """The line's speech bytes when its last decision was requested (None: none yet on this line)."""
-        since_decision = 0.0
-        """Seconds of polls since the last decision was requested (pause-paced only)."""
         warmed = False
         try:
             while not self._conversation_done.is_set():
-                paused = await self._wait_for_poll()
+                await self._wait_for_poll()
                 if not self._can_interrupt():
                     continue
+                for sound in self._sounds:
+                    sound.heard_seconds += poll
                 if self._caller_turns != turn:
                     turn, heard, decided_speech = self._caller_turns, 0.0, None
-                if self._barge_in_count != fired:
-                    fired, since_barge_in = self._barge_in_count, 0.0
-                if not paused:
-                    for sound in self._sounds:
-                        sound.heard_seconds += poll
-                    heard += poll
-                    since_barge_in += poll
-                    since_decision += poll
+                heard += poll
                 if not warmed and self._interruptor is not None and self._barge_in_possible():
                     warmed = True
                     task = asyncio.create_task(self._warm_up_decisions(goal))
                     decisions.add(task)
                     task.add_done_callback(decisions.discard)
+                if self._barge_in_count != fired:
+                    fired, since_barge_in = self._barge_in_count, 0.0
+                since_barge_in += poll
                 if not config.interruptions or (
                     heard <= config.interruption_min_seconds
                     or turn < config.interruption_first_turn
                     or (fired and since_barge_in <= config.interruption_cooldown_seconds)
                     or (config.interruption_max_per_call is not None and fired >= config.interruption_max_per_call)
                 ):
-                    if not paused and (sound := self._due_sound()):
+                    if sound := self._due_sound():
                         task = asyncio.create_task(self._play_sound(sound))
                         decisions.add(task)
                         task.add_done_callback(decisions.discard)
@@ -788,48 +770,25 @@ class CascadeUserSimulator(AbstractUserSimulator):
                 if deciding is not None and not deciding.done():
                     continue
                 forced = self._forces_interruption(turn, heard)
-                waits_for_pause = paced and not paused and since_decision < config.interruption_pause_fallback_seconds
-                if not forced and (self._line_audio.speech_bytes == decided_speech or waits_for_pause):
-                    if not paused and (due := self._due_sound()):
+                if not forced and self._line_audio.speech_bytes == decided_speech:
+                    if due := self._due_sound():
                         task = asyncio.create_task(self._play_sound(due))
                         decisions.add(task)
                         task.add_done_callback(decisions.discard)
                     continue
-                decided_speech, since_decision = self._line_audio.speech_bytes, 0.0
+                decided_speech = self._line_audio.speech_bytes
                 barge_in = BargeIn(decision_ms=0.0, p_interrupt=0.0, forced=forced)
                 line_wav = self._line_audio.wav(max_seconds=DECISION_AUDIO_SECONDS)
-                # Not awaited, so polls keep counting speech (and rolling sounds) while it is out. A decision
-                # woken by a pause rolls no sound if it does not fire: only polls roll them.
-                deciding = asyncio.create_task(
-                    self._decide(goal, line_wav, self._line_audio.seconds, barge_in, roll_sound=not paused)
-                )
+                # Not awaited, so polls keep counting speech (and rolling sounds) while it is out.
+                deciding = asyncio.create_task(self._decide(goal, line_wav, self._line_audio.seconds, barge_in))
                 decisions.add(deciding)
                 deciding.add_done_callback(decisions.discard)
         finally:
             for task in decisions:
                 task.cancel()
 
-    async def _wait_for_poll(self) -> bool:
-        """Wait for the next poll; with pause-paced decisions, return True early when the agent pauses first.
-
-        A pause wakes the watch once (until more speech is heard), and leaves the next poll where it was.
-        """
-        config = self.simulator_config
-        pause = config.interruption_pause_seconds
-        if pause is None:
-            await asyncio.sleep(config.interruption_poll_seconds)
-            return False
-        loop = asyncio.get_running_loop()
-        if self._next_poll_at is None:
-            self._next_poll_at = loop.time() + config.interruption_poll_seconds
-        while (left := self._next_poll_at - loop.time()) > 0:
-            await asyncio.sleep(min(PAUSE_CHECK_SECONDS, left))
-            line = self._line_audio
-            if line.pause_seconds >= pause and line.speech_bytes != self._paused_at_speech:
-                self._paused_at_speech = line.speech_bytes
-                return True
-        self._next_poll_at = None
-        return False
+    async def _wait_for_poll(self) -> None:
+        await asyncio.sleep(self.simulator_config.interruption_poll_seconds)
 
     async def _warm_up_decisions(self, goal: str) -> None:
         """Open the decision connection; a failure only costs the first decision a handshake."""
@@ -852,14 +811,11 @@ class CascadeUserSimulator(AbstractUserSimulator):
             and heard >= self.simulator_config.forced_interruption_after_seconds
         )
 
-    async def _decide(
-        self, goal: str, line_wav: bytes, line_seconds: float, barge_in: BargeIn, *, roll_sound: bool = True
-    ) -> None:
+    async def _decide(self, goal: str, line_wav: bytes, line_seconds: float, barge_in: BargeIn) -> None:
         """One decision; an ``interrupt`` fires if barging in is still allowed and nothing fired since.
 
         It hears the agent's line so far (``line_wav``, ``line_seconds`` long). ``barge_in`` carries
-        whether the decision is forced, and times the barge-in if it fires. If it does not fire, a sound
-        may play instead (unless ``roll_sound`` is off).
+        whether the decision is forced, and times the barge-in if it fires.
         """
         loop = asyncio.get_running_loop()
         requested_at = self._barge_in_count
@@ -900,14 +856,13 @@ class CascadeUserSimulator(AbstractUserSimulator):
                 "reply_ready": reply_ready,
                 "fired": fire,
                 "input_tokens": getattr(self._interruptor, "last_input_tokens", None),
-                "on_pause": not roll_sound,
             },
         )
         if fire:
             barge_in.decision_ms, barge_in.p_interrupt = decision_ms, p_interrupt
             barge_in.missed_ms = max(0.0, self._line_audio.seconds - line_seconds) * 1000.0
             await self._interrupt(barge_in)
-        elif roll_sound and (sound := self._due_sound()):
+        elif sound := self._due_sound():
             await self._play_sound(sound)
 
     def _due_sound(self) -> Sound | None:

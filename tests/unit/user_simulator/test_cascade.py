@@ -2065,14 +2065,12 @@ class _Polls:
     def __init__(self, simulator: CascadeUserSimulator, on_decide=None) -> None:
         self.count = 0
         self.asked: list[int] = []
-        self.rolls: list[bool] = []
         self.lines: list[bytes] = []
-        self._ticks: asyncio.Queue[bool] = asyncio.Queue()
+        self._ticks: asyncio.Queue[None] = asyncio.Queue()
         simulator._wait_for_poll = self._ticks.get
 
-        async def decide(goal, line_wav, line_seconds, barge_in, *, roll_sound=True):
+        async def decide(goal, line_wav, line_seconds, barge_in):
             self.asked.append(self.count)
-            self.rolls.append(roll_sound)
             self.lines.append(line_wav)
             if on_decide is not None:
                 on_decide()
@@ -2083,18 +2081,9 @@ class _Polls:
     async def run(self, polls: int = 1) -> None:
         for _ in range(polls):
             self.count += 1
-            await self._wake(False)
-
-    async def pause(self) -> None:
-        """The agent pauses between polls (pause-paced decisions); recorded in ``asked`` as poll ``count + 0.5``."""
-        self.count += 0.5
-        await self._wake(True)
-        self.count -= 0.5
-
-    async def _wake(self, paused: bool) -> None:
-        self._ticks.put_nowait(paused)
-        for _ in range(3):
-            await asyncio.sleep(0)
+            self._ticks.put_nowait(None)
+            for _ in range(3):
+                await asyncio.sleep(0)
 
     def stop(self) -> None:
         self._watcher.cancel()
@@ -2240,8 +2229,8 @@ async def test_one_decision_is_in_flight_at_a_time_and_the_next_hears_the_line_s
     polls = _Polls(simulator)
     record = simulator._decide
 
-    async def slow_decide(goal, line_wav, line_seconds, barge_in, **kwargs):
-        await record(goal, line_wav, line_seconds, barge_in, **kwargs)
+    async def slow_decide(goal, line_wav, line_seconds, barge_in):
+        await record(goal, line_wav, line_seconds, barge_in)
         await answer.wait()
 
     simulator._decide = slow_decide
@@ -2255,82 +2244,6 @@ async def test_one_decision_is_in_flight_at_a_time_and_the_next_hears_the_line_s
 
     assert polls.asked == [1, 4]
     assert [len(_wav_samples(line)) for line in polls.lines] == [160, 320]
-
-
-@pytest.mark.asyncio
-async def test_pause_paced_decisions_are_asked_at_pauses_and_polls_only_fall_back(tmp_path):
-    simulator = _simulator(tmp_path)
-    simulator.simulator_config = _poll_config(
-        interruption_first_turn=0,
-        interruption_min_seconds=0,
-        interruption_pause_seconds=0.2,
-        interruption_pause_fallback_seconds=3.0,
-    )
-    simulator._can_interrupt = MagicMock(return_value=True)
-    polls = _Polls(simulator)
-
-    simulator._line_audio.append(LOUD_MULAW)
-    await polls.run(1)  # a poll, but no pause yet: it waits for one
-    await polls.pause()  # the agent pauses: decide now
-    simulator._line_audio.append(LOUD_MULAW)
-    await polls.run(3)  # speech with no pause: the third poll since the last decision falls back
-    await polls.pause()  # nothing new said since: no decision
-    polls.stop()
-
-    assert polls.asked == [1.5, 4]
-    assert polls.rolls == [False, True]  # only polls roll sounds
-
-
-@pytest.mark.asyncio
-async def test_pauses_do_not_count_as_heard_speech(tmp_path):
-    simulator = _simulator(tmp_path)
-    simulator.simulator_config = _poll_config(
-        interruption_first_turn=0, interruption_min_seconds=1.0, interruption_pause_seconds=0.2
-    )
-    simulator._can_interrupt = MagicMock(return_value=True)
-    polls = _Polls(simulator)
-
-    simulator._line_audio.append(LOUD_MULAW)
-    await polls.pause()
-    await polls.run(1)  # 1s heard: still in the line's first interruption_min_seconds
-    simulator._line_audio.append(LOUD_MULAW)
-    await polls.pause()
-    await polls.run(1)
-    simulator._line_audio.append(LOUD_MULAW)
-    await polls.pause()
-    polls.stop()
-
-    assert polls.asked == [2.5]
-
-
-@pytest.mark.asyncio
-async def test_a_pause_wakes_the_watch_once_and_keeps_the_poll_cadence(tmp_path):
-    simulator = _simulator(tmp_path)
-    simulator.simulator_config = _poll_config(interruption_pause_seconds=0.1)
-    simulator.simulator_config.interruption_poll_seconds = 0.3
-    loop = asyncio.get_running_loop()
-    simulator._line_audio.append(LOUD_MULAW)
-    simulator._line_audio.append(SILENT_MULAW * 5)  # a 100ms pause
-
-    started = loop.time()
-    assert await simulator._wait_for_poll() is True
-    assert loop.time() - started < 0.2
-    assert await simulator._wait_for_poll() is False  # the same pause wakes it only once
-    assert 0.28 < loop.time() - started < 0.45  # and the poll stays where it was
-
-
-def test_line_pause_counts_silence_since_the_last_speech():
-    line = LineAudio()
-    line.append(SILENT_MULAW)  # leading silence is not part of the line
-    assert line.pause_seconds == 0.0
-    line.append(LOUD_MULAW)
-    line.append(SILENT_MULAW * 2)
-    assert line.pause_seconds == pytest.approx(0.04)
-    line.append(LOUD_MULAW)
-    assert line.pause_seconds == 0.0
-    line.append(SILENT_MULAW)
-    line.clear()
-    assert line.pause_seconds == 0.0
 
 
 def test_config_defaults_to_elevenlabs_stt():

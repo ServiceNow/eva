@@ -44,25 +44,16 @@ class LineAudio:
     def __init__(self) -> None:
         self._mulaw = bytearray()
         self._speech_bytes = 0
-        self._quiet_bytes = 0
 
     def append(self, mulaw: bytes) -> bool:
         """Add a chunk of the agent's audio; returns whether it is part of the line (not leading silence)."""
         loud = audioop.rms(audioop.ulaw2lin(mulaw, 2), 2) >= SILENCE_RMS
         if loud:
             self._speech_bytes += len(mulaw)
-            self._quiet_bytes = 0
         if self._mulaw or loud:
             self._mulaw += mulaw
-            if not loud:
-                self._quiet_bytes += len(mulaw)
             return True
         return False
-
-    @property
-    def pause_seconds(self) -> float:
-        """Silence since the line's last speech-level chunk: how long the agent has paused (0 while speaking)."""
-        return self._quiet_bytes / INPUT_SAMPLE_RATE
 
     @property
     def seconds(self) -> float:
@@ -88,4 +79,3 @@ class LineAudio:
     def clear(self) -> None:
         self._mulaw.clear()
         self._speech_bytes = 0
-        self._quiet_bytes = 0

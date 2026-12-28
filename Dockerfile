@@ -18,8 +18,11 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 COPY pyproject.toml uv.lock README.md ./
 # Stub src so uv can resolve project metadata without the real source
 RUN mkdir -p src/eva && echo '__version__ = "0.0.0"' > src/eva/__init__.py
+# /opt/venv must be writable by the runtime user to install the Krisp SDK into it at container start.
+# Set that here: a chmod in the runtime stage copies the whole venv into a new layer on every source change.
 RUN uv venv /opt/venv && \
-    UV_PROJECT_ENVIRONMENT=/opt/venv uv sync --frozen --no-install-project --no-cache
+    UV_PROJECT_ENVIRONMENT=/opt/venv uv sync --frozen --no-install-project --no-cache && \
+    chmod -R a+rwX /opt/venv
 
 # ============================================
 # Stage 2: Builder — reinstalls only the eva package on source changes
@@ -36,7 +39,8 @@ COPY --from=deps /opt/venv /opt/venv
 # Copy real source and reinstall only the eva package (no deps, ~seconds)
 COPY pyproject.toml README.md ./
 COPY src/ ./src/
-RUN uv pip install --python /opt/venv/bin/python --no-cache --no-deps .
+RUN uv pip install --python /opt/venv/bin/python --no-cache --no-deps . && \
+    chmod -R a+rwX /opt/venv/lib/python3.11/site-packages/eva /opt/venv/lib/python3.11/site-packages/eva-*.dist-info /opt/venv/bin/eva
 
 # ============================================
 # Stage 3: Runtime
@@ -91,9 +95,6 @@ COPY assets/ ./assets/
 # Create non-root user for runtime security
 RUN groupadd --gid 1000 eva && \
     useradd --uid 1000 --gid eva --create-home eva
-
-# /opt/venv must be writable by the runtime user to install the Krisp SDK into it at container start.
-RUN chmod -R a+rwX /opt/venv
 
 # Python runtime settings
 ENV PYTHONPATH="/app/src"
