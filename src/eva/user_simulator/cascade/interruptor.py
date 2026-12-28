@@ -6,7 +6,6 @@ with no transcription lag and no transcription errors; the earlier turns go in a
 
 from __future__ import annotations
 
-import asyncio
 import base64
 import os
 
@@ -106,9 +105,9 @@ class DecisionsInterruptor:
         p_interrupt = float(answer["noul"])
         return ("interrupt" if p_interrupt >= 0.5 else "keep_listening"), p_interrupt
 
-    async def warm_up(self, goal: str, *, connections: int = 1) -> None:
-        """Open ``connections`` pooled connections now, so no handshake lands on a barge-in."""
-        await asyncio.gather(*(self.decide(goal, [], WARM_UP_AUDIO) for _ in range(connections)))
+    async def warm_up(self, goal: str) -> None:
+        """Open the pooled connection now, so no handshake lands on the first decision."""
+        await self.decide(goal, [], WARM_UP_AUDIO)
 
     async def close(self) -> None:
         await self._client.aclose()

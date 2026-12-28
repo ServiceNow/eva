@@ -4,12 +4,14 @@ The model only writes text (``output_modalities: ["text"]``); the caller's Carte
 every other caller line. Server VAD is off, so the model never answers on its own: it only takes in context (the
 conversation as text items, the agent's line as audio) until the caller decides to barge in and asks for a reply.
 
-Each agent turn where a barge-in is possible gets its own connection, opened as the agent starts speaking (the
-handshake is hidden behind ``interruption_min_seconds``, before any decision can fire) and closed when the turn
-ends. Once the conversation is in, the session asks for an out-of-band response of one token over it: Realtime
-caches a prefix only when a response processes it, so without this a barge-in reply processed the instructions and
-the whole history from scratch. With it, the reply finds them cached and only the line audio and its note are new. Closing cancels any response still being generated, so a reply nobody will speak is not paid for. A call
-holds at most one connection at a time: a turn's connection is closed before the next turn's is opened.
+Each agent turn where a barge-in is possible gets its own connection, opened once the line is long enough that
+it could be interrupted (the handshake is hidden behind the rest of ``interruption_min_seconds``, before any
+decision can fire) and closed when the turn ends. Once the conversation is in, the session asks for an
+out-of-band response of one token over it: Realtime caches a prefix only when a response processes it, so
+without this a barge-in reply processed the instructions and the whole history from scratch. With it, the reply
+finds them cached and only the line audio and its note are new. (Without it, first text was ~100ms slower at p50
+and ~400ms at p90.) Closing cancels any response still being generated, so a reply nobody will speak is not
+paid for. A call holds at most one connection at a time: a turn's connection is closed before the next is opened.
 
 The connection's events are read continuously (an unread socket stops answering keepalive pings and is dropped),
 and every send goes through the turn's worker task, in order, so feeding audio never blocks the caller. A
@@ -53,9 +55,9 @@ spent ~550us on each append, so per-chunk appends from a dozen calls took ~1/3 o
 handshakes and keepalives. What is still batched at a barge-in is sent just before the commit."""
 
 COMMIT_EVERY_BYTES = 16000
-"""The line is committed every 2s (of 8kHz mu-law) as it is heard, each commit its own audio item, rather than
-all at once at the barge-in. Whether Realtime then has less to ingest when the reply is requested is what this
-tests: the ``barge_in_reply`` event carries ``uncommitted_ms``, the audio only the barge-in's own commit carried."""
+"""The line is committed every 2s (of 8kHz mu-law) as it is heard, each commit its own audio item, so the
+barge-in's own commit carries at most ~2s however long the line (first text did not vary with up to ~1.8s
+left uncommitted)."""
 MIN_COMMIT_BYTES = 800
 """Realtime rejects a commit of less than 100ms of audio (input_audio_buffer_commit_empty). Less than that left at
 a barge-in is not committed: the reply misses under 100ms of the line rather than the session erroring."""
@@ -111,8 +113,6 @@ class TurnSession:
         self.model = model
         self.line = bytearray(audio)
         """Everything heard of the line, for a connection that has to be reopened at the barge-in."""
-        self.fresh = False
-        """The reply came from a connection reopened at the barge-in (slower: the line is sent at once)."""
         self._client = client
         self._messages = messages
         self._ops: asyncio.Queue[tuple[Any, ...]] = asyncio.Queue()
@@ -128,7 +128,6 @@ class TurnSession:
         self._closing = False
         self._uncommitted = 0
         """Bytes appended to the current connection's input buffer since its last commit."""
-        self._uncommitted_at_reply: int | None = None
         self._warm_event_id: str | None = None
         """The client event id of the cache-warming response.create, so an error it causes is told apart."""
         self._warm_ids: set[str] = set()
@@ -143,11 +142,6 @@ class TurnSession:
     def ready(self) -> bool:
         """Open and unbroken: a barge-in's reply would start without reconnecting."""
         return self._opened and self._broken is None and not self._closing
-
-    @property
-    def uncommitted_ms(self) -> float | None:
-        """Line audio left for the reply's own commit to carry (the rest went in periodic commits); None before."""
-        return None if self._uncommitted_at_reply is None else self._uncommitted_at_reply / 8.0
 
     def append(self, mulaw: bytes) -> None:
         if self._closing:
@@ -205,7 +199,6 @@ class TurnSession:
             "cached_tokens": _cached_tokens(usage),
             "cache_warm": self.warm_usage,
             "finish_reason": "stop",
-            "fresh_session": self.fresh,
         }
         yield ("final", (text, stats))
 
@@ -313,10 +306,8 @@ class TurnSession:
             await self._discard()
             # The history has not changed since the turn began: the interrupted line reaches it after the reply.
             await self._open(self._messages(), bytes(self.line), warm=False)
-            self.fresh = True
         connection = self._connection
         assert connection is not None
-        self._uncommitted_at_reply = self._uncommitted
         # A commit of under 100ms is an error; with no line heard, the reply works from the history alone.
         if self._uncommitted >= MIN_COMMIT_BYTES:
             await self._commit()
@@ -394,7 +385,8 @@ class RealtimeReplier:
 
     ``messages`` returns the caller prompt and history (the caller's own frame) as each turn's session opens;
     ``can_open`` holds a line back while a caller turn is being written (the history would not yet include that
-    turn) and where no barge-in can happen. Audio of a held line is kept, and sent once its session opens.
+    turn), where no barge-in can happen, and until the line is long enough that one could. Audio of a held line
+    is kept, and sent once its session opens.
     """
 
     def __init__(
@@ -434,14 +426,12 @@ class RealtimeReplier:
         return self._session is not None and self._session.ready
 
     def take_line(self) -> TurnSession | None:
-        """Hand the current turn's session to a barge-in; the next audio starts a new turn. None if nothing heard.
+        """Hand the current turn's session to a barge-in; the next audio starts a new turn. None if none is open.
 
         The barge-in owns the session from here: its reply closes it.
         """
         if self._session is None:
-            if not self._held:
-                return None
-            self._start_line()  # a line held back still has its audio: open its session now, for the barge-in
+            return None
         self._flush_batch()  # the reply hears the line up to the barge-in
         session, self._session = self._session, None
         return session

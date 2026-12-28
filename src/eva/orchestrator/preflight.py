@@ -51,7 +51,7 @@ from eva.orchestrator.validation_runner import LLM_METRICS
 from eva.user_simulator.cascade.interruptor import WARM_UP_AUDIO, DecisionsInterruptor
 from eva.user_simulator.cascade.realtime_reply import session_config as realtime_session_config
 from eva.user_simulator.cascade.stt import create_caller_stt
-from eva.user_simulator.cascade.tts import CartesiaStreamingTTS
+from eva.user_simulator.cascade.tts import CartesiaTTS
 from eva.utils.llm_client import LLMClient
 from eva.utils.logging import get_logger
 
@@ -59,6 +59,8 @@ logger = get_logger(__name__)
 
 # 0.3s of 16 kHz mono 16-bit silence — enough to make a streaming STT service open its
 # connection (and reveal an auth failure) without depending on actual speech content.
+REALTIME_PROBE_TIMEOUT_SECONDS = 20.0
+"""Connect and configure the barge-in Realtime session; a probe that never hears back must not hang preflight."""
 _SILENCE_SAMPLE_RATE = 16000
 _SILENCE_PCM = b"\x00\x00" * (_SILENCE_SAMPLE_RATE // 3)
 
@@ -179,16 +181,20 @@ async def _probe_user_sim_llm(sim: CascadeSimulatorConfig) -> tuple[bool, str]:
 
 async def _probe_user_sim_barge_in_llm(sim: CascadeSimulatorConfig) -> tuple[bool, str]:
     """Configure a Realtime session as barge-in replies do (text out, mu-law in) and wait for it to be accepted."""
-    connection = await AsyncOpenAI().realtime.connect(model=sim.barge_in_model).enter()
     try:
-        await connection.session.update(session=realtime_session_config("ping"))
-        async for event in connection:
-            if event.type == "session.updated":
-                return True, ""
-            if event.type == "error":
-                return False, event.error.message
-    finally:
-        await connection.close()
+        async with asyncio.timeout(REALTIME_PROBE_TIMEOUT_SECONDS):
+            connection = await AsyncOpenAI().realtime.connect(model=sim.barge_in_model).enter()
+            try:
+                await connection.session.update(session=realtime_session_config("ping"))
+                async for event in connection:
+                    if event.type == "session.updated":
+                        return True, ""
+                    if event.type == "error":
+                        return False, event.error.message
+            finally:
+                await connection.close()
+    except TimeoutError:
+        return False, f"Realtime session not configured within {REALTIME_PROBE_TIMEOUT_SECONDS:.0f}s"
     return False, "Realtime session closed before it was configured"
 
 
@@ -211,9 +217,10 @@ async def _probe_user_sim_stt(sim: CascadeSimulatorConfig, language: str) -> tup
 
 
 async def _probe_user_sim_tts(sim: CascadeSimulatorConfig, language: str) -> tuple[bool, str]:
-    tts = CartesiaStreamingTTS(sim.tts_model, language=language)
+    tts = CartesiaTTS(sim.tts_model, language=language)
     try:
-        await tts.warm_up(sim.female_voice)
+        async for _ in tts.stream("Okay.", voice_id=sim.female_voice):
+            pass
     finally:
         await tts.close()
     return True, ""

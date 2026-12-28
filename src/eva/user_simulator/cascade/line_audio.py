@@ -71,11 +71,10 @@ class LineAudio:
             mulaw = mulaw[-int(max_seconds * INPUT_SAMPLE_RATE) :]
         return mulaw_wav(mulaw)
 
-    def take(self) -> bytes:
-        """Return the line so far as a WAV file and start the next line."""
-        wav = self.wav()
-        self.clear()
-        return wav
+    @property
+    def speech_bytes(self) -> int:
+        """Speech-level audio taken in so far: unchanged between two reads means nothing new was said."""
+        return self._speech_bytes
 
     def clear(self) -> None:
         self._mulaw.clear()

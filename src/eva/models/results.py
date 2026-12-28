@@ -55,11 +55,6 @@ class BargeInRecord(BaseModel):
     decision_ms: float = Field(..., description="Decision request -> verdict")
     gap_ms: float | None = Field(None, description="Silence between the opener ending and the reply's first audio")
     opener_ms: float | None = Field(None, description="Length of the opener played")
-    expected_first_audio_ms: float | None = Field(
-        None,
-        description="Opener start -> reply's first audio expected when the opener was chosen (from recent barge-ins); "
-        "the opener picked is the one whose length best covers it",
-    )
     first_text_ms: float | None = Field(
         None, description="Opener start -> the reply model's first text (the reply is requested as the opener starts)"
     )

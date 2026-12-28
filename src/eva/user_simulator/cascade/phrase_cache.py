@@ -13,8 +13,8 @@ try:
 except ImportError:  # Python 3.13+
     import audioop_lts as audioop
 
-from eva.user_simulator.cascade.barge_in import pcm_ms, trim_silence
-from eva.user_simulator.cascade.tts import TTS_SAMPLE_RATE, CallerTTS
+from eva.user_simulator.cascade.barge_in import trim_silence
+from eva.user_simulator.cascade.tts import TTS_SAMPLE_RATE, CartesiaTTS
 
 SOUND_BANK_DIR = Path(__file__).resolve().parents[4] / "data" / "sound_bank"
 """``<sound_name>/phrases.json`` (phrases by language code, rendered with the caller's own voice) and/or
@@ -24,9 +24,8 @@ PHRASES_FILE = "phrases.json"
 DEFAULT_LANGUAGE = "en"
 """Whose phrases a sound uses for a language its phrases.json does not have."""
 OPENER_SOUND = "barge_in_opener"
-FIT_TOLERANCE_MS = 150.0
-"""Slack below the length ``pick_for`` asks for: an opener this much short still covers the reply (the gap it
-leaves is about the natural pause the target already allows for)."""
+"""The sound-bank entry holding barge-in openers. It plays only as the start of a barge-in and is never
+rolled for, so it is not a name for the ``back_channel`` list."""
 
 _RenderKey = tuple[str, str, str, float | None, str]
 """(TTS model, language, voice, speed, phrase): everything that changes a rendered phrase's audio."""
@@ -34,8 +33,6 @@ _rendered: dict[_RenderKey, tuple[asyncio.AbstractEventLoop, asyncio.Task[bytes]
 """Phrases rendered (or being rendered) in this process, shared by every call: the same few phrases in the same
 voices otherwise went to Cartesia ~10 at a time per call start, and calls starting together took up to 36s to
 connect. Kept per event loop, since a task cannot be awaited from another."""
-"""The sound-bank entry holding barge-in openers. It plays only as the start of a barge-in and is never
-rolled for, so it is not a name for the ``back_channel`` list."""
 
 
 def load_wav_pcm(path: Path) -> bytes:
@@ -79,7 +76,7 @@ class PhraseCache:
     def __bool__(self) -> bool:
         return bool(self.entries)
 
-    async def render(self, tts: CallerTTS, voice_id: str, *, speed: float | None = None) -> None:
+    async def render(self, tts: CartesiaTTS, voice_id: str, *, speed: float | None = None) -> None:
         """Render the text phrases in ``voice_id``, reusing any this process has already rendered (see ``_rendered``)."""
 
         async def synthesize(phrase: str) -> bytes:
@@ -107,15 +104,3 @@ class PhraseCache:
 
     def pick(self) -> tuple[str, bytes]:
         return random.choice(self.entries)
-
-    def pick_for(self, target_ms: float) -> tuple[str, bytes]:
-        """A random entry at least ``target_ms`` long (less ``FIT_TOLERANCE_MS``), else the longest.
-
-        Used for openers, whose length is the cover a barge-in's reply has to start behind. A longer opener than
-        needed costs nothing (the reply waits behind it, at the minimum gap), so every opener that covers the
-        reply stays in the draw; only a slow reply narrows it to the longest.
-        """
-        covering = [entry for entry in self.entries if pcm_ms(len(entry[1])) >= target_ms - FIT_TOLERANCE_MS]
-        if covering:
-            return random.choice(covering)
-        return max(self.entries, key=lambda entry: len(entry[1]))

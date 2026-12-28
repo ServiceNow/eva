@@ -11,7 +11,6 @@ import asyncio
 import base64
 import json
 import os
-from collections.abc import Callable
 from contextlib import suppress
 from typing import Any
 
@@ -35,7 +34,7 @@ STT_AUDIO_FORMAT = AudioFormat.PCM_16000
 STT_SAMPLE_RATE = 16000
 """What Scribe is sent. The same 8kHz audio decoded and upsampled to 16kHz PCM16 transcribed
 ~120ms faster (STT lag p50 422 vs 540ms) than sending Scribe the mu-law directly, with no
-change in the information it carries (scripts/measure_barge_in_latency.py, STT_BACKENDS)."""
+change in the information it carries."""
 
 MIN_COMMIT_SECONDS = 0.3
 """Scribe's minimum uncommitted audio for a commit; less closes the session ("only 0.30s of uncommitted audio")."""
@@ -68,8 +67,6 @@ class ScribeStreamingSTT:
         self._pending_commits = 0
         self._uncommitted_bytes = 0
         self._resample_state = None
-        self.on_final: Callable[[str, int], None] | None = None
-        """Called with each final's text and the commits still owed a final when it arrived (diagnostics)."""
 
     async def start(self) -> None:
         """Open the realtime session."""
@@ -135,8 +132,6 @@ class ScribeStreamingSTT:
 
     def _on_committed(self, data: dict[str, Any]) -> None:
         text = data.get("text", "").strip()
-        if self.on_final is not None:
-            self.on_final(text, self._pending_commits)
         if not self._pending_commits:
             # Scribe also commits on its own (e.g. a long unbroken stretch of speech). That text is real
             # and owes nobody a commit, so keep it rather than lose it or fail the call.
@@ -207,8 +202,6 @@ class OpenAIStreamingSTT:
         self._closing = False
         self._session_ready = asyncio.Event()
         self.committed_event = asyncio.Event()
-        self.on_final: Callable[[str, int], None] | None = None
-        """Called with each final's text and the commits still owed a final when it arrived (diagnostics)."""
         self._unacked_commits = 0
         """Expected commits OpenAI has not yet acknowledged with an item id."""
         self._pending_items: set[str] = set()
@@ -382,8 +375,6 @@ class OpenAIStreamingSTT:
 
     def _on_completed(self, item: str, transcript: str) -> None:
         text = transcript.strip()
-        if self.on_final is not None:
-            self.on_final(text, self._pending_commits)
         if item not in self._pending_items:
             logger.warning(f"Final transcript with no commit outstanding, keeping it: {text[:120]!r}")
         self._segments[item] = text

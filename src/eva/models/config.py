@@ -558,12 +558,6 @@ class CascadeSimulatorConfig(BaseModel):
     )
     tts: Literal["cartesia"] = Field("cartesia", description="TTS provider for the caller's speech.")
     tts_model: str = Field("sonic-3.6", description="TTS model.")
-    tts_transport: Literal["websocket", "sse"] = Field(
-        "websocket",
-        description="How the caller reaches Cartesia: one persistent WebSocket per call (each line or barge-in "
-        "segment a context on it, the socket reopened in the background if it drops), or an HTTP SSE request "
-        "per line over a pooled connection.",
-    )
     female_voice: str = Field("f786b574-daa5-4673-aa0c-cbe3e8534c02", description="TTS voice for female personas.")
     male_voice: str = Field("a0e99841-438c-4a64-b679-ae501e7d6091", description="TTS voice for male personas.")
     interruptions: bool = Field(
@@ -630,7 +624,7 @@ class CascadeSimulatorConfig(BaseModel):
         "the choice alone is not enough. Forced decisions always fire.",
     )
     interruption_max_decision_ms: float | None = Field(
-        1500,
+        800,
         gt=0,
         description="An interrupt verdict whose decision took longer than this does not fire: the caller would cut "
         "in late, after what prompted it. The reply always hears the line's audio up to the barge-in, so this guards "
