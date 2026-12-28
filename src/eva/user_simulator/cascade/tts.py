@@ -35,6 +35,16 @@ WS_CLOSE_TIMEOUT_SECONDS = 2.0
 CONTEXT_ATTEMPTS = 2
 """A context whose socket drops before any audio arrived is resent once on a new socket."""
 
+STREAM_BUFFER_DELAY_MS = 320
+"""Cartesia's ``max_buffer_delay_ms`` for text streamed into a context (``send``): the longest it holds text
+waiting for enough context before it starts speaking. Its default (3000ms) waits for the sentence's closing
+punctuation, which for a one-sentence barge-in reply is the whole reply: first audio came ~150ms after the
+last delta. At 320ms first audio came 70-240ms sooner (en, es) with total duration within 2% of the whole-text
+rendering and no pauses inside words; at 200ms and below the first cut added 360-600ms pauses mid-phrase, and
+at 0 every delta was rendered alone. Text ending in sentence punctuation (".", "。", "।") still starts at once.
+Sent on every input of the context, as the body is. Whole-text lines (``stream``) are complete at once and
+do not send it."""
+
 CALLER_SPEED = 1
 """Cartesia generation_config.speed for barge-ins (openers and replies); regular turns use the voice's
 default. People speed up when they cut in, and it shortens pre-rendered openers. Fixed for now; promote
@@ -45,7 +55,8 @@ class TTSContext:
     """One line of caller speech: a Cartesia context, its text sent whole (``finish``) or as it is written.
 
     Text streamed in with ``send`` goes out with ``continue: true`` and is concatenated verbatim, so Cartesia
-    decides where to start speaking (its own buffering, in any language); ``finish`` closes the input.
+    decides where to start speaking (its own buffering, in any language, capped by ``max_buffer_delay_ms``);
+    ``finish`` closes the input.
     ``audio`` yields sample-aligned PCM16 as it is generated. A socket that drops before any audio arrived
     is retried on a new one with all the text sent so far; after audio, it fails the line.
     """
@@ -168,13 +179,22 @@ class CartesiaTTS:
         self._background: set[asyncio.Task[None]] = set()
         self._closed = False
 
-    def context(self, *, voice_id: str, speed: float | None = None) -> TTSContext:
-        """A new line, to be given text (``send`` / ``finish``) while its ``audio`` is read."""
-        return TTSContext(self, _request_body(self.model, self.language, voice_id, speed))
+    def context(
+        self,
+        *,
+        voice_id: str,
+        speed: float | None = None,
+        max_buffer_delay_ms: int | None = STREAM_BUFFER_DELAY_MS,
+    ) -> TTSContext:
+        """A new line, to be given text (``send`` / ``finish``) while its ``audio`` is read.
+
+        ``max_buffer_delay_ms`` caps how long Cartesia holds streamed text back (None: Cartesia's default).
+        """
+        return TTSContext(self, _request_body(self.model, self.language, voice_id, speed, max_buffer_delay_ms))
 
     async def stream(self, text: str, *, voice_id: str, speed: float | None = None) -> AsyncIterator[bytes]:
         """Yield sample-aligned PCM16 chunks of ``text``, whole, as they are generated."""
-        context = self.context(voice_id=voice_id, speed=speed)
+        context = self.context(voice_id=voice_id, speed=speed, max_buffer_delay_ms=None)
         await context.finish(text)
         async for chunk in context.audio():
             yield chunk
@@ -273,7 +293,9 @@ class CartesiaTTS:
         task.add_done_callback(self._background.discard)
 
 
-def _request_body(model: str, language: str, voice_id: str, speed: float | None) -> dict[str, Any]:
+def _request_body(
+    model: str, language: str, voice_id: str, speed: float | None, max_buffer_delay_ms: int | None = None
+) -> dict[str, Any]:
     """The fields every input of a context repeats unchanged (Cartesia requires them to match)."""
     body: dict[str, Any] = {
         "model_id": model,
@@ -283,6 +305,8 @@ def _request_body(model: str, language: str, voice_id: str, speed: float | None)
     }
     if speed is not None:
         body["generation_config"] = {"speed": speed}
+    if max_buffer_delay_ms is not None:
+        body["max_buffer_delay_ms"] = max_buffer_delay_ms
     return body
 
 

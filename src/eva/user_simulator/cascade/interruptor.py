@@ -27,15 +27,17 @@ DECISION_INSTRUCTIONS = """You are the caller on a live phone call with a suppor
 The agent is speaking; the audio is their line so far, and they have not finished it.
 
 Keep listening by default. Cut in only when something the agent has ALREADY FULLY SAID would derail your call:
-1. Wrong caller detail. The agent reads back or uses a detail of yours (name, code, ID, date, time, flight, \
+1. Wrong caller detail. The agent reads back or uses a detail of yours (name, code, ID, date, time, \
 amount, item) that is not yours and acts on it, or stops reading an identifier after a small part and moves on.
 2. Failed lookup on a wrong value. The agent reports that a search or check on a value that is not yours failed.
 3. Unwanted action. The agent reports doing, or announces starting, something you did not agree to or that \
-breaks a MUST HAVE in your goal, including a transfer or handoff you refused or have not yet answered.
+breaks a MUST HAVE in your goal, including a transfer or handoff you refused or have not yet answered, or moving \
+to transfer or end the call while a MUST HAVE you still need from them (a code, number, confirmation) is unmet.
 4. Contradiction. The agent states a key fact that plainly conflicts with what it or you said earlier.
 
 Not reasons: correct read-backs; describing your current record; questions, offers, options, fees or policies; \
-a failed lookup on a value that is yours; anything you can simply answer after the line.
+the agent starting to answer what you asked; a failed lookup on a value that is yours; anything you can simply \
+answer after the line.
 
 Timing. Cut in on the agent's report, not your prediction of it. A suspicious read-back is not yet a reason: \
 wait for what the agent did with it (lookup result, action, transfer). The agent must have finished saying the \
@@ -47,7 +49,8 @@ Should the caller cut in on the agent right now?"""
 DECISION_CRITERIA = {
     "true_description": "A clause the agent has finished saying reports something that derails the call: a wrong "
     "or cut-short caller detail acted on, a failed lookup on a value that is not yours, an action or transfer you "
-    "did not agree to, or a plain contradiction of a key fact.",
+    "did not agree to, a transfer or end of call while a MUST HAVE is still unmet, or a plain contradiction of a "
+    "key fact.",
     "false_description": "The default. Nothing said so far derails the call, or the reporting clause is still "
     "being spoken.",
 }
@@ -63,8 +66,12 @@ def decisions_api_key() -> str:
 class DecisionsInterruptor:
     """Asks whether the caller should cut in on the agent's in-progress line."""
 
-    def __init__(self, model: str) -> None:
+    def __init__(self, model: str, history_turns: int | None = None) -> None:
         self.model = model
+        self.history_turns = history_turns
+        """Most recent turns of history a decision reads (None: all of them)."""
+        self.last_input_tokens: int | None = None
+        """Input tokens the last decision was billed for, as the API reports them."""
         self._client = httpx.AsyncClient(
             base_url=GEMINI_API_BASE,
             headers={"x-goog-api-key": decisions_api_key()},
@@ -79,9 +86,10 @@ class DecisionsInterruptor:
         ("assistant" is the agent); ``line_wav`` is the agent's in-progress line as a WAV file.
         ``choice`` is ``interrupt`` when P(interrupt) is at least 0.5, else ``keep_listening``.
         """
-        conversation = "\n".join(
-            f"{'Agent' if turn['role'] == 'assistant' else 'Caller'}: {turn['content']}" for turn in history
-        )
+        turns = [f"{'Agent' if turn['role'] == 'assistant' else 'Caller'}: {turn['content']}" for turn in history]
+        if self.history_turns is not None and len(turns) > self.history_turns:
+            turns = ["(earlier turns omitted)", *turns[len(turns) - self.history_turns :]]
+        conversation = "\n".join(turns)
         response = await self._client.post(
             DECISIONS_PATH,
             json={
@@ -101,8 +109,9 @@ class DecisionsInterruptor:
         )
         if response.is_error:
             raise RuntimeError(f"Decisions API {response.status_code}: {response.text[:500]}")
-        answer = response.json()["answers"][QUESTION]
-        p_interrupt = float(answer["noul"])
+        body = response.json()
+        self.last_input_tokens = (body.get("usage") or {}).get("total_input_tokens")
+        p_interrupt = float(body["answers"][QUESTION]["noul"])
         return ("interrupt" if p_interrupt >= 0.5 else "keep_listening"), p_interrupt
 
     async def warm_up(self, goal: str) -> None:

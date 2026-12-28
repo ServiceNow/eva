@@ -109,8 +109,12 @@ class TurnSession:
         model: str,
         messages: Callable[[], list[dict[str, Any]]],
         audio: bytes,
+        *,
+        warm_cache: bool = True,
     ) -> None:
         self.model = model
+        self.warm_cache = warm_cache
+        """Warm the prompt cache as the session opens (see the module docstring); off saves its tokens."""
         self.line = bytearray(audio)
         """Everything heard of the line, for a connection that has to be reopened at the barge-in."""
         self._client = client
@@ -209,7 +213,7 @@ class TurnSession:
         reply reopens the connection with it.
         """
         try:
-            await self._open(messages, audio, warm=True)
+            await self._open(messages, audio, warm=self.warm_cache)
         except Exception as exc:
             self._fail(f"failed to open: {exc!r}")
         try:
@@ -396,8 +400,11 @@ class RealtimeReplier:
         can_open: Callable[[], bool],
         *,
         api_key: str | None = None,
+        warm_cache: bool = True,
     ) -> None:
         self.model = model
+        self.warm_cache = warm_cache
+        """Passed to each turn's session (see ``TurnSession.warm_cache``)."""
         self._client = AsyncOpenAI(api_key=api_key or os.environ.get("OPENAI_API_KEY"))
         self._messages = messages
         self._can_open = can_open
@@ -464,7 +471,7 @@ class RealtimeReplier:
         audio = bytes(self._held)
         self._held.clear()
         self._batch.clear()
-        session = TurnSession(self._client, self.model, self._messages, audio)
+        session = TurnSession(self._client, self.model, self._messages, audio, warm_cache=self.warm_cache)
         self._sessions.add(session)
         session._worker.add_done_callback(lambda _: self._sessions.discard(session))
         self._session = session

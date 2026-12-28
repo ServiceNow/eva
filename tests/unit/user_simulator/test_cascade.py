@@ -60,7 +60,9 @@ def _no_router(monkeypatch):
     monkeypatch.setenv("OPENAI_API_KEY", "test-key")
     monkeypatch.setenv("GOOGLE_API_KEY", "test-key")
     monkeypatch.setattr(
-        cascade_simulator, "DecisionsInterruptor", MagicMock(side_effect=lambda _: MagicMock(warm_up=AsyncMock()))
+        cascade_simulator,
+        "DecisionsInterruptor",
+        MagicMock(side_effect=lambda *_, **__: MagicMock(warm_up=AsyncMock(), last_input_tokens=None)),
     )
 
 
@@ -814,10 +816,12 @@ def _unbatched_realtime_audio(monkeypatch):
     monkeypatch.setattr(realtime_reply, "APPEND_BATCH_BYTES", 1)
 
 
-def _realtime_replier(*connections: _FakeRealtime, enter=None, messages=None, can_open=lambda: True):
+def _realtime_replier(
+    *connections: _FakeRealtime, enter=None, messages=None, can_open=lambda: True, warm_cache: bool = True
+):
     """A RealtimeReplier on fake connections; ``messages`` is the live conversation list it reads."""
     messages = messages if messages is not None else _line_messages()
-    replier = RealtimeReplier("gpt-realtime-test", lambda: list(messages), can_open, api_key="x")
+    replier = RealtimeReplier("gpt-realtime-test", lambda: list(messages), can_open, api_key="x", warm_cache=warm_cache)
     replier._client = _realtime_client(*connections, enter=enter)
     return replier
 
@@ -1091,6 +1095,21 @@ async def test_a_failed_cache_warm_up_leaves_the_session_usable():
     items = await _reply_to(replier.take_line())
     assert items[-1][1][0] == "Wait."
     assert items[-1][1][1]["cache_warm"] == {"error": "max_output_tokens too low"}
+    await replier.close()
+
+
+@pytest.mark.asyncio
+async def test_with_interruption_caching_off_no_session_warms_the_cache():
+    connection = _FakeRealtime(*_reply_events("Wait."))
+    replier = _realtime_replier(connection, warm_cache=False)
+    await replier.feed(LOUD_MULAW)
+    await _settle()
+
+    assert connection.warm_creates() == []
+    assert replier.ready()
+    items = await _reply_to(replier.take_line())
+    assert items[-1][1][0] == "Wait."
+    assert items[-1][1][1]["cache_warm"] is None
     await replier.close()
 
 
@@ -1494,6 +1513,8 @@ async def test_websocket_tts_multiplexes_requests_on_one_socket(monkeypatch):
     # Normal turns speak at the voice's natural speed; CALLER_SPEED is reserved for barge-ins.
     assert "generation_config" not in socket.requests[0]
     assert socket.requests[1]["generation_config"] == {"speed": 1.1}
+    # A whole line is complete at once: no buffer cap, so normal-turn requests are unchanged.
+    assert all("max_buffer_delay_ms" not in request for request in socket.requests)
     await tts.close()
 
 
@@ -1521,6 +1542,8 @@ async def test_websocket_tts_streams_a_line_into_one_context_as_it_is_written(mo
         == 1
     )
     assert socket.requests[0]["language"] == "fr" and socket.requests[0]["generation_config"] == {"speed": 1.1}
+    # Streamed text is spoken once Cartesia has held it this long, not only at the sentence's end.
+    assert all(r["max_buffer_delay_ms"] == tts_module.STREAM_BUFFER_DELAY_MS for r in socket.requests)
     await tts.close()
 
 
@@ -1926,6 +1949,20 @@ async def test_decision_input_carries_goal_history_and_the_line_audio():
 
 
 @pytest.mark.asyncio
+async def test_decision_history_can_be_cut_to_the_latest_turns_and_billed_tokens_are_kept():
+    requests: list[dict] = []
+    interruptor = DecisionsInterruptor("gemini-test-decision", history_turns=2)
+    interruptor._client = _decisions(requests)
+    history = [{"role": "assistant" if i % 2 else "user", "content": f"turn {i}"} for i in range(5)]
+
+    await interruptor.decide("goal", history, b"RIFF")
+
+    text = requests[0]["body"]["input"][0]["text"]
+    assert "<conversation>\n(earlier turns omitted)\nAgent: turn 3\nCaller: turn 4\n</conversation>" in text
+    assert interruptor.last_input_tokens is None  # the stand-in reports no usage
+
+
+@pytest.mark.asyncio
 async def test_decision_asks_one_yes_no_question_and_reads_its_probability():
     requests: list[dict] = []
     interruptor = DecisionsInterruptor("gemini-test-decision")
@@ -2028,12 +2065,14 @@ class _Polls:
     def __init__(self, simulator: CascadeUserSimulator, on_decide=None) -> None:
         self.count = 0
         self.asked: list[int] = []
+        self.rolls: list[bool] = []
         self.lines: list[bytes] = []
-        self._ticks: asyncio.Queue[None] = asyncio.Queue()
+        self._ticks: asyncio.Queue[bool] = asyncio.Queue()
         simulator._wait_for_poll = self._ticks.get
 
-        async def decide(goal, line_wav, line_seconds, barge_in):
+        async def decide(goal, line_wav, line_seconds, barge_in, *, roll_sound=True):
             self.asked.append(self.count)
+            self.rolls.append(roll_sound)
             self.lines.append(line_wav)
             if on_decide is not None:
                 on_decide()
@@ -2044,9 +2083,18 @@ class _Polls:
     async def run(self, polls: int = 1) -> None:
         for _ in range(polls):
             self.count += 1
-            self._ticks.put_nowait(None)
-            for _ in range(3):
-                await asyncio.sleep(0)
+            await self._wake(False)
+
+    async def pause(self) -> None:
+        """The agent pauses between polls (pause-paced decisions); recorded in ``asked`` as poll ``count + 0.5``."""
+        self.count += 0.5
+        await self._wake(True)
+        self.count -= 0.5
+
+    async def _wake(self, paused: bool) -> None:
+        self._ticks.put_nowait(paused)
+        for _ in range(3):
+            await asyncio.sleep(0)
 
     def stop(self) -> None:
         self._watcher.cancel()
@@ -2192,8 +2240,8 @@ async def test_one_decision_is_in_flight_at_a_time_and_the_next_hears_the_line_s
     polls = _Polls(simulator)
     record = simulator._decide
 
-    async def slow_decide(goal, line_wav, line_seconds, barge_in):
-        await record(goal, line_wav, line_seconds, barge_in)
+    async def slow_decide(goal, line_wav, line_seconds, barge_in, **kwargs):
+        await record(goal, line_wav, line_seconds, barge_in, **kwargs)
         await answer.wait()
 
     simulator._decide = slow_decide
@@ -2207,6 +2255,82 @@ async def test_one_decision_is_in_flight_at_a_time_and_the_next_hears_the_line_s
 
     assert polls.asked == [1, 4]
     assert [len(_wav_samples(line)) for line in polls.lines] == [160, 320]
+
+
+@pytest.mark.asyncio
+async def test_pause_paced_decisions_are_asked_at_pauses_and_polls_only_fall_back(tmp_path):
+    simulator = _simulator(tmp_path)
+    simulator.simulator_config = _poll_config(
+        interruption_first_turn=0,
+        interruption_min_seconds=0,
+        interruption_pause_seconds=0.2,
+        interruption_pause_fallback_seconds=3.0,
+    )
+    simulator._can_interrupt = MagicMock(return_value=True)
+    polls = _Polls(simulator)
+
+    simulator._line_audio.append(LOUD_MULAW)
+    await polls.run(1)  # a poll, but no pause yet: it waits for one
+    await polls.pause()  # the agent pauses: decide now
+    simulator._line_audio.append(LOUD_MULAW)
+    await polls.run(3)  # speech with no pause: the third poll since the last decision falls back
+    await polls.pause()  # nothing new said since: no decision
+    polls.stop()
+
+    assert polls.asked == [1.5, 4]
+    assert polls.rolls == [False, True]  # only polls roll sounds
+
+
+@pytest.mark.asyncio
+async def test_pauses_do_not_count_as_heard_speech(tmp_path):
+    simulator = _simulator(tmp_path)
+    simulator.simulator_config = _poll_config(
+        interruption_first_turn=0, interruption_min_seconds=1.0, interruption_pause_seconds=0.2
+    )
+    simulator._can_interrupt = MagicMock(return_value=True)
+    polls = _Polls(simulator)
+
+    simulator._line_audio.append(LOUD_MULAW)
+    await polls.pause()
+    await polls.run(1)  # 1s heard: still in the line's first interruption_min_seconds
+    simulator._line_audio.append(LOUD_MULAW)
+    await polls.pause()
+    await polls.run(1)
+    simulator._line_audio.append(LOUD_MULAW)
+    await polls.pause()
+    polls.stop()
+
+    assert polls.asked == [2.5]
+
+
+@pytest.mark.asyncio
+async def test_a_pause_wakes_the_watch_once_and_keeps_the_poll_cadence(tmp_path):
+    simulator = _simulator(tmp_path)
+    simulator.simulator_config = _poll_config(interruption_pause_seconds=0.1)
+    simulator.simulator_config.interruption_poll_seconds = 0.3
+    loop = asyncio.get_running_loop()
+    simulator._line_audio.append(LOUD_MULAW)
+    simulator._line_audio.append(SILENT_MULAW * 5)  # a 100ms pause
+
+    started = loop.time()
+    assert await simulator._wait_for_poll() is True
+    assert loop.time() - started < 0.2
+    assert await simulator._wait_for_poll() is False  # the same pause wakes it only once
+    assert 0.28 < loop.time() - started < 0.45  # and the poll stays where it was
+
+
+def test_line_pause_counts_silence_since_the_last_speech():
+    line = LineAudio()
+    line.append(SILENT_MULAW)  # leading silence is not part of the line
+    assert line.pause_seconds == 0.0
+    line.append(LOUD_MULAW)
+    line.append(SILENT_MULAW * 2)
+    assert line.pause_seconds == pytest.approx(0.04)
+    line.append(LOUD_MULAW)
+    assert line.pause_seconds == 0.0
+    line.append(SILENT_MULAW)
+    line.clear()
+    assert line.pause_seconds == 0.0
 
 
 def test_config_defaults_to_elevenlabs_stt():

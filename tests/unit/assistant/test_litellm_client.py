@@ -12,7 +12,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import litellm
 import pytest
 
-from eva.assistant.services.llm import LiteLLMClient
+from eva.assistant.services.llm import LiteLLMClient, _cached_tokens
 from eva.utils import router
 
 # ---------------------------------------------------------------------------
@@ -752,6 +752,30 @@ class TestResponsesApiCost:
         response._hidden_params = {"response_cost": 0.01}
         _, stats = client._parse_responses_output(response, 1.0)
         assert stats["cost"] == 0.01
+
+
+class TestCachedTokens:
+    def test_responses_api_stats_report_cached_input_tokens(self):
+        client = LiteLLMClient.__new__(LiteLLMClient)
+        client.model = "gpt-5.2"
+        response = _make_mock_response([_make_message_item("ok")])
+        response._hidden_params = {}
+        response.usage.input_tokens_details = SimpleNamespace(cached_tokens=4091)
+        _, stats = client._parse_responses_output(response, 1.0)
+        assert stats["cached_tokens"] == 4091
+
+    @pytest.mark.parametrize(
+        ("usage", "expected"),
+        [
+            (None, None),
+            (SimpleNamespace(prompt_tokens=1), None),  # the provider reports no details
+            (SimpleNamespace(prompt_tokens_details={"cached_tokens": 3}), 3),  # details as a dict
+            (SimpleNamespace(prompt_tokens_details=SimpleNamespace(cached_tokens=None)), None),
+            (MagicMock(), None),  # not a count
+        ],
+    )
+    def test_chat_completions_details(self, usage, expected):
+        assert _cached_tokens(usage, "prompt_tokens_details") == expected
 
 
 class TestResponsesApiUnsupportedEndpoint:
