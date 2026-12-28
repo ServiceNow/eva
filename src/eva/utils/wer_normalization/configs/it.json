@@ -451,5 +451,16 @@
   "decimal_separator": "comma",
   "thousand_separators": [
     "dot"
-  ]
+  ],
+  "spoken_symbols": {
+    "trattino": "-",
+    "trattino basso": "_",
+    "underscore": "_",
+    "chiocciola": "@",
+    "barra obliqua": "/",
+    "slash": "/"
+  },
+  "spoken_symbols_code_only": {
+    "barra": "/"
+  }
 }
