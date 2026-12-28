@@ -3,6 +3,7 @@ import { createPortal } from 'react-dom';
 import { ChevronDown, ArrowUp, ArrowDown } from 'lucide-react';
 import { invertedMetrics, getValue, groupedSystems, hasCleanData, domainLabels } from '../../data/leaderboardData';
 import type { SystemStats, DomainOrPooled } from '../../data/leaderboardData';
+import { ThirdPartyBadge } from './ThirdPartyBadge';
 
 const DOMAIN_TABS: DomainOrPooled[] = ['pooled', 'airline', 'itsm', 'medical_hr'];
 import { getScaledHeatmapColor, useThemeColors, useThemeMode } from '../../styles/theme';
@@ -450,6 +451,7 @@ export function MetricHeatmap({ title, description, metricKeys, metricLabels, ba
                   <tr className="border-b border-border-default/30">
                     <td className={`py-2.5 px-3 sticky left-0 bg-bg-secondary z-10 ${wrapNames ? 'whitespace-normal' : 'whitespace-nowrap'}`}>
                       <SystemName system={s} componentColors={componentColors} />
+                      {s.third_party && <ThirdPartyBadge />}
                     </td>
                     {aggCols.map((col, i) => {
                       const v = getValue(s, col.metric, domain);
@@ -568,6 +570,7 @@ export function MetricHeatmap({ title, description, metricKeys, metricLabels, ba
                   <tr className="border-b border-border-default/30">
                     <td className="py-2 px-2 sticky left-0 bg-bg-secondary z-10 text-xs">
                       <SystemName system={s} componentColors={componentColors} />
+                      {s.third_party && <ThirdPartyBadge />}
                     </td>
                     {showAggCols.map((col) => {
                       const v = getValue(s, col.metric, domain);
