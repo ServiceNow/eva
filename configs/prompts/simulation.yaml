@@ -261,6 +261,18 @@ delegation_agent:
     {backend_addendum}
     """
 
+# Gemini Live Duplex (gemini_live_duplex), appended to realtime_agent.system_prompt. Duplex accepts no text turns, so
+# the greeting is part of the system instruction. backchannel_policy.off is Google's verbatim steering block (keep its
+# wording and punctuation); 'auto' sends no block and keeps the model default.
+gemini_live_duplex:
+  greeting: |
+    When the call connects, speak first: greet the caller by saying, word for word: {initial_message}
+
+  backchannel_policy:
+    "off": |
+      Model backchannel frequency: LOW.
+      - Do not emit mid-turn backchannels (e.g., "mm-hmm", "yeah", "right") while the user is speaking; remain completely silent until the user finishes their turn (unless explicitly asked to echo or confirm).
+
 # ==============================================
 # User Simulator Prompts
 # ==============================================

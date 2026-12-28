@@ -211,10 +211,9 @@ class LiveInputMeter:
     zero while nothing is sent, the way a burst limit would count it.
     """
 
-    _BYTES_PER_S = LIVE_SAMPLE_RATE * 2
-
-    def __init__(self, interval_s: float = INPUT_RATE_LOG_INTERVAL_S) -> None:
+    def __init__(self, interval_s: float = INPUT_RATE_LOG_INTERVAL_S, sample_rate: int = LIVE_SAMPLE_RATE) -> None:
         self._interval_s = interval_s
+        self._bytes_per_s = sample_rate * 2
         self._totals = {"user": 0, "silence": 0}
         self._window = {"user": 0, "silence": 0}
         self._dropped = {"user": 0, "silence": 0}
@@ -236,7 +235,7 @@ class LiveInputMeter:
             self._window_start = now
         self._totals[source] += nbytes
         self._window[source] += nbytes
-        self._lead_s = self.lead_s(now) + nbytes / self._BYTES_PER_S
+        self._lead_s = self.lead_s(now) + nbytes / self._bytes_per_s
         self._last_add = now
         self._max_lead_s = max(self._max_lead_s, self._lead_s)
 
@@ -254,7 +253,7 @@ class LiveInputMeter:
         if self._window_start is None or now - self._window_start < self._interval_s:
             return None
         wall = now - self._window_start
-        user_s, silence_s = self._window["user"] / self._BYTES_PER_S, self._window["silence"] / self._BYTES_PER_S
+        user_s, silence_s = self._window["user"] / self._bytes_per_s, self._window["silence"] / self._bytes_per_s
         rep = InputRateReport(
             wall_s=wall,
             user_s=user_s,
@@ -263,8 +262,8 @@ class LiveInputMeter:
             lead_s=self.lead_s(now),
             max_lead_s=self._max_lead_s,
             max_feed_lag_s=self._max_feed_lag_s,
-            dropped_user_s=self._dropped["user"] / self._BYTES_PER_S,
-            dropped_silence_s=self._dropped["silence"] / self._BYTES_PER_S,
+            dropped_user_s=self._dropped["user"] / self._bytes_per_s,
+            dropped_silence_s=self._dropped["silence"] / self._bytes_per_s,
         )
         self._window = {"user": 0, "silence": 0}
         self._dropped = {"user": 0, "silence": 0}

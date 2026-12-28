@@ -223,6 +223,7 @@ class ModelConfig(BaseModel):
         description=(
             "Backchannel policy in the voice model's prompt of delegation frameworks (openai_live, "
             "muse_realtime_voice): 'off' tells the model not to backchannel, 'auto' allows moderate backchannels. "
+            "gemini_live_duplex: 'off' sends Google's low-backchannel steering block, 'auto' keeps the model default. "
             "Note that backchannel control cannot be guaranteed. Ignored by other pipelines."
         ),
     )
@@ -615,6 +616,7 @@ class RunConfig(BaseSettings):
         "pipecat",
         "openai_realtime",
         "gemini_live",
+        "gemini_live_duplex",
         "elevenlabs",
         "grok_voice",
         "smallest_hydra",
@@ -630,6 +632,7 @@ class RunConfig(BaseSettings):
             "'pipecat' (default): Pipecat pipeline."
             "'openai_realtime': OpenAI Realtime API directly."
             "'gemini_live': Gemini Live API via google-genai."
+            "'gemini_live_duplex': Gemini Live Duplex (gemini-live-duplex-1) via the Live Interactions API."
             "'elevenlabs': ElevenLabs Conversational AI API."
             "'grok_voice': xAI Grok voice realtime API."
             "'smallest_hydra': Smallest Hydra speech-to-speech API."

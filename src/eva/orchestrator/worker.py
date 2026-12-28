@@ -49,6 +49,10 @@ def _get_server_class(framework: str, s2s_provider: str | None = None) -> type[A
         from eva.assistant.gemini_live_server import GeminiLiveAssistantServer
 
         return GeminiLiveAssistantServer
+    elif framework == "gemini_live_duplex":
+        from eva.assistant.gemini_live_duplex_server import GeminiLiveDuplexAssistantServer
+
+        return GeminiLiveDuplexAssistantServer
     elif framework == "elevenlabs":
         from eva.assistant.elevenlabs_server import ElevenLabsAssistantServer
 
@@ -84,8 +88,8 @@ def _get_server_class(framework: str, s2s_provider: str | None = None) -> type[A
     else:
         raise ValueError(
             f"Unknown framework: {framework!r}. "
-            "Supported: pipecat, openai_realtime, gemini_live, elevenlabs, grok_voice, smallest_hydra, cartesia, phonic, "
-            "krisp, openai_live, muse_realtime_voice"
+            "Supported: pipecat, openai_realtime, gemini_live, gemini_live_duplex, elevenlabs, grok_voice, "
+            "smallest_hydra, cartesia, phonic, krisp, openai_live, muse_realtime_voice"
         )
 
 
