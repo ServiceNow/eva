@@ -324,11 +324,14 @@ class TestRunValidation:
             record_dir.mkdir(parents=True)
             (record_dir / "result.json").write_text(json.dumps({"conversation_ended_reason": reason}))
         gate_metrics = _gate_result({"record_1": _gate_score(), "record_2": _gate_score()})
+        # MetricsRunner.run() also returns untargeted records with a metrics.json on disk,
+        # so record_1 comes back with passing verdicts although it was not judged.
         llm_metrics = {
-            "record_2": RecordMetrics(
-                record_id="record_2",
+            record_id: RecordMetrics(
+                record_id=record_id,
                 metrics={name: _make_score(name, 1.0) for name in LLM_METRICS},
             )
+            for record_id in ("record_1", "record_2")
         }
         patcher, calls = _patch_runners(gate_metrics, llm_metrics)
 
