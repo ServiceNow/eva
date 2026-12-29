@@ -12,6 +12,7 @@ import os
 import httpx
 
 from eva.user_simulator.cascade.line_audio import mulaw_wav
+from eva.user_simulator.cascade.usage import UsageTracker
 
 GEMINI_API_BASE = "https://generativelanguage.googleapis.com/v1beta"
 DECISIONS_PATH = "/decisions"
@@ -66,8 +67,9 @@ def decisions_api_key() -> str:
 class DecisionsInterruptor:
     """Asks whether the caller should cut in on the agent's in-progress line."""
 
-    def __init__(self, model: str, history_turns: int | None = None) -> None:
+    def __init__(self, model: str, history_turns: int | None = None, *, usage: UsageTracker | None = None) -> None:
         self.model = model
+        self.usage = usage or UsageTracker()
         self.history_turns = history_turns
         """Most recent turns of history a decision reads (None: all of them)."""
         self.last_input_tokens: int | None = None
@@ -90,6 +92,8 @@ class DecisionsInterruptor:
         if self.history_turns is not None and len(turns) > self.history_turns:
             turns = ["(earlier turns omitted)", *turns[len(turns) - self.history_turns :]]
         conversation = "\n".join(turns)
+        # 8kHz mu-law WAV: one byte per sample (the header is negligible).
+        self.usage.add("decisions", self.model, requests=1, audio_seconds_sent=len(line_wav) / 8000)
         response = await self._client.post(
             DECISIONS_PATH,
             json={
@@ -111,6 +115,7 @@ class DecisionsInterruptor:
             raise RuntimeError(f"Decisions API {response.status_code}: {response.text[:500]}")
         body = response.json()
         self.last_input_tokens = (body.get("usage") or {}).get("total_input_tokens")
+        self.usage.add("decisions", self.model, body.get("usage"), responses=1)
         p_interrupt = float(body["answers"][QUESTION]["noul"])
         return ("interrupt" if p_interrupt >= 0.5 else "keep_listening"), p_interrupt
 

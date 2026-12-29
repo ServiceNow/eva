@@ -610,11 +610,11 @@ class CascadeSimulatorConfig(BaseModel):
         "phrases.json (phrases by language code) rendered in the caller's voice and/or male/ and female/ folders of WAVs. A comma-separated "
         "env value is accepted; empty disables them.",
     )
-    back_channel_ramp_seconds: float = Field(
-        60.0,
+    back_channel_mean_seconds: float = Field(
+        8.0,
         gt=0,
-        description="Sets how often back-channel sounds play: a sound's chance per poll is the seconds of agent "
-        "speech since it last played over this, capped at 0.5, and it cannot play below 0.2. Higher is rarer.",
+        description="Sets how often back-channel sounds play: a few seconds into the agent's line, a sound's "
+        "chance per poll is the poll interval over this. Higher is rarer.",
     )
     forced_interruption_every_turns: int | None = Field(
         None,

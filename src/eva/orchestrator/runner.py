@@ -23,6 +23,7 @@ from eva.orchestrator.port_pool import PortPool
 from eva.orchestrator.preflight import run_preflight
 from eva.orchestrator.validation_runner import ValidationResult, ValidationRunner
 from eva.orchestrator.worker import ConversationWorker, latency_stats
+from eva.user_simulator.cascade.usage import aggregate_usage
 from eva.utils.conversation_checks import check_conversation_finished, find_records_with_llm_generic_error
 from eva.utils.culture import get_language_addendum
 from eva.utils.logging import get_logger
@@ -583,6 +584,8 @@ class BenchmarkRunner:
 
         llm_generic_error_record_ids = find_records_with_llm_generic_error(self.output_dir, successful_ids)
         barge_in_summary, back_channel_summary = self._aggregate_caller_events(successful_ids)
+        # Every attempt costs money, so usage covers all conversations, not only the successful ones.
+        simulator_usage = aggregate_usage(self.output_dir / "records")
         eval_summary_path = self.output_dir / "evaluation_summary.json"
         with open(eval_summary_path, "w") as f:
             json.dump(
@@ -604,6 +607,7 @@ class BenchmarkRunner:
                     },
                     **({"barge_in": barge_in_summary} if barge_in_summary else {}),
                     **({"back_channel": back_channel_summary} if back_channel_summary else {}),
+                    **({"user_simulator_usage": simulator_usage} if simulator_usage else {}),
                     "rerun_history": rerun_history,
                     "final_failures": final_failures,
                 },

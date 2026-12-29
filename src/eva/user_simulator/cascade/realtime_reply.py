@@ -35,6 +35,7 @@ from openai import AsyncOpenAI
 from openai.resources.realtime.realtime import AsyncRealtimeConnection
 from openai.types.realtime import RealtimeResponseCreateParamsParam
 
+from eva.user_simulator.cascade.usage import UsageTracker
 from eva.utils.logging import get_logger
 
 logger = get_logger(__name__)
@@ -111,8 +112,10 @@ class TurnSession:
         audio: bytes,
         *,
         warm_cache: bool = True,
+        usage: UsageTracker | None = None,
     ) -> None:
         self.model = model
+        self.usage = usage or UsageTracker()
         self.warm_cache = warm_cache
         """Warm the prompt cache as the session opens (see the module docstring); off saves its tokens."""
         self.line = bytearray(audio)
@@ -289,6 +292,7 @@ class TurnSession:
             "metadata": {PURPOSE_KEY: CACHE_WARM},
         }
         await connection.response.create(event_id=self._warm_event_id, response=response)
+        self.usage.add("barge_in_cache_warm", self.model, requests=1)
 
     async def _send_audio(self, mulaw: bytes) -> None:
         """Append line audio, committing it every ``COMMIT_EVERY_BYTES`` so it is ingested while the agent talks."""
@@ -318,6 +322,7 @@ class TurnSession:
         await connection.conversation.item.create(item=_item("system", note))
         self._responding = True
         await connection.response.create()
+        self.usage.add("barge_in_reply", self.model, requests=1)
         if not requested.done():
             requested.set_result(self._events)
 
@@ -334,12 +339,15 @@ class TurnSession:
                 elif event.type == "response.done":
                     if _is_warm(event.response):
                         usage = getattr(event.response, "usage", None)
+                        self.usage.add("barge_in_cache_warm", self.model, usage, responses=1)
                         self.warm_usage = {
                             "input_tokens": getattr(usage, "input_tokens", None),
                             "cached_tokens": _cached_tokens(usage),
                         }
                         continue
                     self._responding = False
+                    usage = getattr(event.response, "usage", None)
+                    self.usage.add("barge_in_reply", self.model, usage, responses=1)
                     events.put_nowait(event)
                 elif event.type == "error":
                     if (
@@ -401,8 +409,10 @@ class RealtimeReplier:
         *,
         api_key: str | None = None,
         warm_cache: bool = True,
+        usage: UsageTracker | None = None,
     ) -> None:
         self.model = model
+        self.usage = usage or UsageTracker()
         self.warm_cache = warm_cache
         """Passed to each turn's session (see ``TurnSession.warm_cache``)."""
         self._client = AsyncOpenAI(api_key=api_key or os.environ.get("OPENAI_API_KEY"))
@@ -471,7 +481,9 @@ class RealtimeReplier:
         audio = bytes(self._held)
         self._held.clear()
         self._batch.clear()
-        session = TurnSession(self._client, self.model, self._messages, audio, warm_cache=self.warm_cache)
+        session = TurnSession(
+            self._client, self.model, self._messages, audio, warm_cache=self.warm_cache, usage=self.usage
+        )
         self._sessions.add(session)
         session._worker.add_done_callback(lambda _: self._sessions.discard(session))
         self._session = session

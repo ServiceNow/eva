@@ -28,6 +28,7 @@ from eva.user_simulator.cascade.phrase_cache import OPENER_SOUND, PhraseCache
 from eva.user_simulator.cascade.realtime_reply import RealtimeReplier, TurnSession
 from eva.user_simulator.cascade.stt import INPUT_SAMPLE_RATE, create_caller_stt
 from eva.user_simulator.cascade.tts import CALLER_SPEED, TTS_SAMPLE_RATE, CartesiaTTS
+from eva.user_simulator.cascade.usage import USAGE_FILE, UsageTracker
 from eva.utils.logging import get_logger
 from eva.utils.prompt_manager import get_prompt_manager
 
@@ -81,10 +82,10 @@ mu-law: median ~0.5s for 30s, ~0.8s for 60s, ~1.2s for 90s), and a slow decision
 SOUND_PLAY_MARGIN_SECONDS = 0.5
 """Slack past a sound's own length before giving up on it: one that never finishes means the send
 loop has stopped, and the caller counts as speaking (blocking barge-ins and turns) until it is given up."""
-SOUND_MIN_PROBABILITY = 0.2
-"""No sound plays while its chance is below this."""
-SOUND_MAX_PROBABILITY = 0.5
-"""Where a sound's chance stops climbing."""
+SOUND_LEAD_SECONDS = 2.0
+"""No sound plays until this much of the agent's line has been heard (since the line began, or the last sound)."""
+SOUND_RISE_SECONDS = 6.0
+"""How long past the lead a sound's chance takes to climb to its full value."""
 
 BARGE_IN_NOTE = """The agent is still speaking: the audio above is their line so far, cut off where you stopped \
 listening. You are cutting them off now, and you have ALREADY said "{opener}" out loud. Write only \
@@ -105,7 +106,7 @@ class Sound:
     name: str
     cache: PhraseCache
     heard_seconds: float = 0.0
-    """Seconds of agent speech heard since it last played (or since the call began)."""
+    """Seconds of the agent's line heard since it began or this sound last played."""
 
 
 _FENCE = re.compile(r"^```[a-z]*\s*|\s*```$", re.MULTILINE)
@@ -212,10 +213,16 @@ class CascadeUserSimulator(AbstractUserSimulator):
         if perturbation_config and perturbation_config.accent is not None:
             raise ValueError("Cascade caller does not support ElevenLabs-specific accent variants")
         self.simulator_config = simulator_config
+        self.usage = UsageTracker()
+        """Billable usage of every model this call uses, saved to ``USAGE_FILE``."""
         self._stt = create_caller_stt(
-            simulator_config.stt, simulator_config.stt_model, language=language, domain=agent_id.removeprefix("agent_")
+            simulator_config.stt,
+            simulator_config.stt_model,
+            language=language,
+            domain=agent_id.removeprefix("agent_"),
+            usage=self.usage,
         )
-        self._tts = CartesiaTTS(simulator_config.tts_model, language=language)
+        self._tts = CartesiaTTS(simulator_config.tts_model, language=language, usage=self.usage)
         self._llm = LiteLLMClient(model=simulator_config.model)
         open_after = max(0.0, simulator_config.interruption_min_seconds - REALTIME_OPEN_LEAD_SECONDS)
         self._replier = (
@@ -224,6 +231,7 @@ class CascadeUserSimulator(AbstractUserSimulator):
                 self._messages,
                 lambda: not self._turn_active and self._barge_in_possible() and self._line_audio.seconds >= open_after,
                 warm_cache=simulator_config.interruption_caching,
+                usage=self.usage,
             )
             if simulator_config.interruptions
             else None
@@ -242,7 +250,9 @@ class CascadeUserSimulator(AbstractUserSimulator):
         self._kept_listening = 0
         self._interruptor = (
             DecisionsInterruptor(
-                simulator_config.interruption_model, history_turns=simulator_config.interruption_history_turns
+                simulator_config.interruption_model,
+                history_turns=simulator_config.interruption_history_turns,
+                usage=self.usage,
             )
             if simulator_config.interruptions
             else None
@@ -298,6 +308,7 @@ class CascadeUserSimulator(AbstractUserSimulator):
             # Logged last, after any error, so the final event carries the true end reason.
             self.event_logger.log_connection_state("session_ended", {"reason": self._end_reason})
             self.event_logger.save()
+            self.usage.save(self.output_dir / USAGE_FILE)
         return self._end_reason
 
     async def _run_cascade_conversation(self) -> None:
@@ -617,9 +628,21 @@ class CascadeUserSimulator(AbstractUserSimulator):
         tools = [END_CALL_TOOL]
         if self._kept_listening < MAX_KEEP_LISTENING_IN_A_ROW:
             tools.append(KEEP_LISTENING_TOOL)
+        model = self.simulator_config.model
+        self.usage.add("caller_llm", model, requests=1)
         async for kind, payload in self._llm.complete_stream(messages=messages, tools=tools):
             if kind == "final":
                 message, stats = payload
+        self.usage.add(
+            "caller_llm",
+            model,
+            responses=1,
+            input_tokens=stats.get("prompt_tokens"),
+            cached_tokens=stats.get("cached_tokens"),
+            output_tokens=stats.get("completion_tokens"),
+            reasoning_tokens=stats.get("reasoning_tokens"),
+            litellm_cost_usd=stats.get("cost"),
+        )
         utterance, _ = extract_turn(message)
         spoke = False
         if utterance and not calls_tool(message, "keep_listening"):
@@ -743,11 +766,13 @@ class CascadeUserSimulator(AbstractUserSimulator):
                 await self._wait_for_poll()
                 if not self._can_interrupt():
                     continue
-                for sound in self._sounds:
-                    sound.heard_seconds += poll
                 if self._caller_turns != turn:
                     turn, heard, decided_speech = self._caller_turns, 0.0, None
+                    for sound in self._sounds:
+                        sound.heard_seconds = 0.0
                 heard += poll
+                for sound in self._sounds:
+                    sound.heard_seconds += poll
                 if not warmed and self._interruptor is not None and self._barge_in_possible():
                     warmed = True
                     task = asyncio.create_task(self._warm_up_decisions(goal))
@@ -868,16 +893,18 @@ class CascadeUserSimulator(AbstractUserSimulator):
     def _due_sound(self) -> Sound | None:
         """The first sound whose roll succeeds, if one may play now; its heard seconds start over.
 
-        Sounds play only where a barge-in could start, and one at a time. A sound's chance is its seconds of
-        agent speech since it last played over ``back_channel_ramp_seconds``, capped at ``SOUND_MAX_PROBABILITY``,
-        and it cannot play below ``SOUND_MIN_PROBABILITY``. Earlier sounds in the list roll first.
+        Sounds play only where a barge-in could start, and one at a time. A sound's chance per poll is zero for
+        the first ``SOUND_LEAD_SECONDS`` of the line, climbs over ``SOUND_RISE_SECONDS``, then stays at the poll
+        interval over ``back_channel_mean_seconds``, so the gaps between sounds vary widely. Nothing carries
+        over between lines, including after a barge-in. Earlier sounds in the list roll first.
         """
         if self._sound_playing or not self._can_interrupt():
             return None
-        ramp = self.simulator_config.back_channel_ramp_seconds
+        config = self.simulator_config
+        full = min(1.0, config.interruption_poll_seconds / config.back_channel_mean_seconds)
         for sound in self._sounds:
-            probability = min(SOUND_MAX_PROBABILITY, sound.heard_seconds / ramp)
-            if sound.cache and probability >= SOUND_MIN_PROBABILITY and random.random() < probability:
+            climbed = min(1.0, max(0.0, sound.heard_seconds - SOUND_LEAD_SECONDS) / SOUND_RISE_SECONDS)
+            if sound.cache and random.random() < full * climbed:
                 sound.heard_seconds = 0.0
                 self._sound_playing = True  # before any await, so no other roll plays over it
                 return sound

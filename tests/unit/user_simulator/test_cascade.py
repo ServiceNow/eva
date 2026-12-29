@@ -2413,7 +2413,7 @@ async def test_forced_interrupt_fires_even_when_the_decision_is_slow(tmp_path):
 
 
 def _sound(name: str = "back_channel", *, heard: float = 30.0, phrase: str = "Mhm.") -> Sound:
-    """A rendered sound; 30s heard is the top of the default 60s ramp (P = 0.5)."""
+    """A rendered sound; 30s heard is past the lead and rise, so its chance is full (1/8 per 1s poll)."""
     cache = PhraseCache([])
     cache.entries = [(phrase, LOUD_PCM)]
     return Sound(name, cache, heard_seconds=heard)
@@ -2474,9 +2474,9 @@ async def test_sound_is_not_a_turn_or_a_barge_in(tmp_path, monkeypatch):
     simulator._audio_interface.notify_user_utterance_complete.assert_not_called()
 
 
-@pytest.mark.parametrize(("heard", "plays"), [(0, False), (11.9, False), (12, True), (120, True)])
+@pytest.mark.parametrize(("heard", "plays"), [(0, False), (2, False), (2.1, True), (120, True)])
 @pytest.mark.asyncio
-async def test_sound_needs_its_minimum_probability(tmp_path, monkeypatch, heard, plays):
+async def test_sound_needs_the_lead_in(tmp_path, monkeypatch, heard, plays):
     simulator = _sound_simulator(tmp_path, monkeypatch, "keep_listening", _sound(heard=heard))
 
     await simulator._decide("goal", b"wav", 1.0, _trigger())
@@ -2485,7 +2485,13 @@ async def test_sound_needs_its_minimum_probability(tmp_path, monkeypatch, heard,
 
 
 @pytest.mark.parametrize(
-    ("heard", "roll", "plays"), [(18, 0.29, True), (18, 0.31, False), (120, 0.49, True), (120, 0.51, False)]
+    ("heard", "roll", "plays"),
+    [
+        (5, 0.062, True),  # halfway up the rise: 1/16
+        (5, 0.063, False),
+        (120, 0.124, True),  # capped at 1/8
+        (120, 0.126, False),
+    ],
 )
 @pytest.mark.asyncio
 async def test_sound_chance_climbs_with_speech_heard_and_is_capped(tmp_path, monkeypatch, heard, roll, plays):

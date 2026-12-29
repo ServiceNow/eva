@@ -13,6 +13,7 @@ from typing import Any
 
 import websockets
 
+from eva.user_simulator.cascade.usage import UsageTracker
 from eva.utils.logging import get_logger
 
 logger = get_logger(__name__)
@@ -104,7 +105,11 @@ class TTSContext:
                     self._done = True
                     raise RuntimeError(f"Caller TTS failed: {event.get('message') or event}")
                 if kind == "chunk" and event.get("data"):
-                    pcm, carry = _align(carry + base64.b64decode(event["data"]))
+                    data = base64.b64decode(event["data"])
+                    self._tts.usage.add(
+                        "tts", self._tts.model, audio_seconds_received=len(data) / (TTS_SAMPLE_RATE * 2)
+                    )
+                    pcm, carry = _align(carry + data)
                     if pcm:
                         yielded = True
                         yield pcm
@@ -153,6 +158,7 @@ class TTSContext:
             await self._ws.send(
                 json.dumps({**self._body, "transcript": text, "context_id": self._id, "continue": more})
             )
+            self._tts.usage.add("tts", self._tts.model, characters=len(text))
         except websockets.ConnectionClosed as exc:
             # The reader fails this context too; either way ``audio`` retries with the text kept here.
             self._queue.put_nowait(exc)
@@ -166,8 +172,11 @@ class CartesiaTTS:
     between lines rather than on one.
     """
 
-    def __init__(self, model: str, *, language: str = "en", api_key: str | None = None) -> None:
+    def __init__(
+        self, model: str, *, language: str = "en", api_key: str | None = None, usage: UsageTracker | None = None
+    ) -> None:
         self.model = model
+        self.usage = usage or UsageTracker()
         self.language = language.split("-")[0]
         self._api_key = api_key or os.environ.get("CARTESIA_API_KEY", "")
         self._ws: Any = None

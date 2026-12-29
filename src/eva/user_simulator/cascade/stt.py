@@ -11,6 +11,7 @@ import asyncio
 import base64
 import json
 import os
+import time
 from contextlib import suppress
 from typing import Any
 
@@ -22,6 +23,7 @@ except ImportError:  # Python 3.13+
 import websockets
 from elevenlabs.realtime import AudioFormat, CommitStrategy, RealtimeConnection, RealtimeEvents, ScribeRealtime
 
+from eva.user_simulator.cascade.usage import UsageTracker
 from eva.utils.logging import get_logger
 from eva.utils.prompt_manager import PromptManager
 
@@ -55,8 +57,11 @@ class ScribeStreamingSTT:
         *,
         language: str = "en",
         api_key: str | None = None,
+        usage: UsageTracker | None = None,
     ) -> None:
         self.model = model
+        self.usage = usage or UsageTracker()
+        self._opened_at: float | None = None
         self.language = language.split("-")[0]
         self._api_key = api_key or os.environ.get("ELEVENLABS_API_KEY", "")
         self._connection: RealtimeConnection | None = None
@@ -79,6 +84,8 @@ class ScribeStreamingSTT:
                 "language_code": self.language,
             }
         )
+        self._opened_at = time.monotonic()
+        self.usage.add("stt", self.model, sessions=1)
         self._connection.on(RealtimeEvents.COMMITTED_TRANSCRIPT, self._on_committed)
         self._connection.on(RealtimeEvents.ERROR, self._on_error)
 
@@ -92,6 +99,7 @@ class ScribeStreamingSTT:
             )
             self._uncommitted_bytes += len(pcm)
             await self._connection.send({"audio_base_64": base64.b64encode(pcm).decode("ascii")})
+            self.usage.add("stt", self.model, audio_seconds_sent=len(pcm) / (STT_SAMPLE_RATE * 2))
 
     def expect_commit(self) -> None:
         """Count a commit as pending from the moment it is requested, before ``commit`` sends it.
@@ -109,6 +117,7 @@ class ScribeStreamingSTT:
             missing = int(COMMIT_PAD_SECONDS * STT_SAMPLE_RATE * 2) - self._uncommitted_bytes
             if missing > 0:
                 await self._connection.send({"audio_base_64": base64.b64encode(bytes(missing)).decode("ascii")})
+                self.usage.add("stt", self.model, audio_seconds_sent=missing / (STT_SAMPLE_RATE * 2))
             self._uncommitted_bytes = 0
             await self._connection.commit()
 
@@ -124,6 +133,9 @@ class ScribeStreamingSTT:
         # Our own close makes the SDK's receive loop raise (Scribe sends no close frame back),
         # which it reports as an ERROR event; anything after this point is teardown, not a failure.
         self._closing = True
+        if self._opened_at is not None:
+            self.usage.add("stt", self.model, session_seconds=time.monotonic() - self._opened_at)
+            self._opened_at = None
         if connection is not None:
             try:
                 await connection.close()
@@ -187,8 +199,11 @@ class OpenAIStreamingSTT:
         prompt: str | None = None,
         keywords: list[str] | None = None,
         api_key: str | None = None,
+        usage: UsageTracker | None = None,
     ) -> None:
         self.model = model
+        self.usage = usage or UsageTracker()
+        self._opened_at: float | None = None
         self.language = language.split("-")[0]
         self.delay = delay
         self.prompt = prompt
@@ -227,6 +242,8 @@ class OpenAIStreamingSTT:
                     additional_headers={"Authorization": f"Bearer {self._api_key}"},
                     open_timeout=OPENAI_OPEN_TIMEOUT_SECONDS,
                 )
+                self._opened_at = time.monotonic()
+                self.usage.add("stt", self.model, sessions=1)
                 break
             except (TimeoutError, OSError, websockets.InvalidHandshake) as exc:
                 if attempt == OPENAI_CONNECT_ATTEMPTS:
@@ -312,6 +329,9 @@ class OpenAIStreamingSTT:
         """Close the session. Safe to call twice."""
         ws, self._ws = self._ws, None
         self._closing = True
+        if self._opened_at is not None:
+            self.usage.add("stt", self.model, session_seconds=time.monotonic() - self._opened_at)
+            self._opened_at = None
         if ws is not None:
             try:
                 await ws.close()
@@ -324,6 +344,7 @@ class OpenAIStreamingSTT:
 
     async def _append(self, pcm: bytes) -> None:
         await self._send({"type": "input_audio_buffer.append", "audio": base64.b64encode(pcm).decode("ascii")})
+        self.usage.add("stt", self.model, audio_seconds_sent=len(pcm) / (OPENAI_SAMPLE_RATE * 2))
 
     async def _send(self, event: dict[str, Any]) -> None:
         if self._ws is not None:
@@ -345,6 +366,8 @@ class OpenAIStreamingSTT:
         elif kind == "input_audio_buffer.committed":
             self._on_committed(data.get("item_id", ""))
         elif kind == "conversation.item.input_audio_transcription.completed":
+            # OpenAI reports what each segment was billed, as tokens or as seconds.
+            self.usage.add("stt", self.model, data.get("usage"))
             self._on_completed(data.get("item_id", ""), data.get("transcript", ""))
         elif kind == "conversation.item.input_audio_transcription.failed":
             logger.warning(f"Caller STT could not transcribe a segment: {data.get('error')}")
@@ -400,6 +423,7 @@ def create_caller_stt(
     *,
     language: str = "en",
     domain: str | None = None,
+    usage: UsageTracker | None = None,
 ) -> CallerSTT:
     """The caller's STT (finals only) for a ``CascadeSimulatorConfig.stt`` provider.
 
@@ -414,5 +438,5 @@ def create_caller_stt(
                 prompt = prompts.get_template(f"user_simulator.stt_prompt_{domain}").strip()
             with suppress(KeyError):
                 keywords = [k.strip() for k in prompts.get_template(f"user_simulator.stt_keywords_{domain}").split(",")]
-        return OpenAIStreamingSTT(model, language=language, prompt=prompt, keywords=keywords)
-    return ScribeStreamingSTT(model, language=language)
+        return OpenAIStreamingSTT(model, language=language, prompt=prompt, keywords=keywords, usage=usage)
+    return ScribeStreamingSTT(model, language=language, usage=usage)
