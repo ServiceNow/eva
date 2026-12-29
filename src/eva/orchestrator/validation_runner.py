@@ -5,6 +5,7 @@ import json
 from dataclasses import dataclass, field
 from pathlib import Path
 
+from eva.assistant.base_server import RECORD_INVALID_REASON
 from eva.metrics.runner import MetricsRunner
 from eva.models.record import EvaluationRecord
 from eva.models.results import RecordMetrics
@@ -79,14 +80,16 @@ class ValidationRunner:
         time_limit_ids = []
         truly_not_finished = []
         for record_id in not_finished:
-            result_path = self.run_dir / "records" / record_id / "result.json"
-            if result_path.exists():
-                with open(result_path) as f:
-                    result_data = json.load(f)
-                if result_data.get("conversation_ended_reason") == "time_limit_exceeded":
-                    time_limit_ids.append(record_id)
-                    continue
+            if self._ended_reason(record_id) == "time_limit_exceeded":
+                time_limit_ids.append(record_id)
+                continue
             truly_not_finished.append(record_id)
+
+        # An unscoreable call can still end in a goodbye, and an interrupted run leaves its
+        # result.json behind, so reject it here whatever the gate said.
+        invalid_ids = {record_id for record_id in gate_passed if self._ended_reason(record_id) == RECORD_INVALID_REASON}
+        gate_passed = [record_id for record_id in gate_passed if record_id not in invalid_ids]
+        truly_not_finished.extend(sorted(invalid_ids))
 
         logger.info(
             f"Gate: {len(gate_passed)} passed ({len(agent_timeout_ids)} agent_timeout_on_user_turn), "
@@ -187,6 +190,14 @@ class ValidationRunner:
         if not skip_gate:
             vr.scores[GATE_METRIC] = 1.0
         return vr
+
+    def _ended_reason(self, output_id: str) -> str | None:
+        """Read ``conversation_ended_reason`` from a record's result.json, if it has one."""
+        result_path = self.run_dir / "records" / output_id / "result.json"
+        if not result_path.exists():
+            return None
+        with open(result_path) as f:
+            return json.load(f).get("conversation_ended_reason")
 
     @staticmethod
     def _partition(
