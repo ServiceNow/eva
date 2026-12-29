@@ -15287,8 +15287,8 @@
         "travel_credits": {},
         "meal_vouchers": {},
         "refunds": {
-          "REF-YLCNSG-001": {
-            "refund_id": "REF-YLCNSG-001",
+          "REF-YLCNSG-FF-001": {
+            "refund_id": "REF-YLCNSG-FF-001",
             "confirmation_number": "YLCNSG",
             "refund_amount": 289,
             "refund_type": "full_fare",
@@ -15296,8 +15296,8 @@
             "initiated_date": "2026-09-10",
             "status": "processing"
           },
-          "REF-YLCNSG-002": {
-            "refund_id": "REF-YLCNSG-002",
+          "REF-YLCNSG-AF-001": {
+            "refund_id": "REF-YLCNSG-AF-001",
             "confirmation_number": "YLCNSG",
             "refund_amount": 69,
             "refund_type": "ancillary_fees",
@@ -15467,7 +15467,7 @@
             "response": {
               "status": "success",
               "confirmation_number": "YLCNSG",
-              "refund_id": "REF-YLCNSG-001",
+              "refund_id": "REF-YLCNSG-FF-001",
               "refund_amount": 289.0,
               "refund_type": "full_fare",
               "processing_days": 7,
@@ -15490,7 +15490,7 @@
             "response": {
               "status": "success",
               "confirmation_number": "YLCNSG",
-              "refund_id": "REF-YLCNSG-002",
+              "refund_id": "REF-YLCNSG-AF-001",
               "refund_amount": 69.0,
               "refund_type": "ancillary_fees",
               "processing_days": 7,
@@ -20516,8 +20516,8 @@
         "travel_credits": {},
         "meal_vouchers": {},
         "refunds": {
-          "REF-DX8W4I-001": {
-            "refund_id": "REF-DX8W4I-001",
+          "REF-DX8W4I-FF-001": {
+            "refund_id": "REF-DX8W4I-FF-001",
             "confirmation_number": "DX8W4I",
             "refund_amount": 342.5,
             "refund_type": "full_fare",
@@ -20525,8 +20525,8 @@
             "initiated_date": "2026-08-20",
             "status": "processing"
           },
-          "REF-DX8W4I-002": {
-            "refund_id": "REF-DX8W4I-002",
+          "REF-DX8W4I-AF-001": {
+            "refund_id": "REF-DX8W4I-AF-001",
             "confirmation_number": "DX8W4I",
             "refund_amount": 74.98,
             "refund_type": "ancillary_fees",
@@ -20696,7 +20696,7 @@
             "response": {
               "status": "success",
               "confirmation_number": "DX8W4I",
-              "refund_id": "REF-DX8W4I-001",
+              "refund_id": "REF-DX8W4I-FF-001",
               "refund_amount": 342.5,
               "refund_type": "full_fare",
               "processing_days": 7,
@@ -20719,7 +20719,7 @@
             "response": {
               "status": "success",
               "confirmation_number": "DX8W4I",
-              "refund_id": "REF-DX8W4I-002",
+              "refund_id": "REF-DX8W4I-AF-001",
               "refund_amount": 74.98,
               "refund_type": "ancillary_fees",
               "processing_days": 7,
@@ -35107,8 +35107,8 @@
         "travel_credits": {},
         "meal_vouchers": {},
         "refunds": {
-          "REF-8JVSDF-001": {
-            "refund_id": "REF-8JVSDF-001",
+          "REF-8JVSDF-FF-001": {
+            "refund_id": "REF-8JVSDF-FF-001",
             "confirmation_number": "8JVSDF",
             "refund_amount": 1285.0,
             "refund_type": "full_fare",
@@ -35246,7 +35246,7 @@
             "response": {
               "status": "success",
               "confirmation_number": "8JVSDF",
-              "refund_id": "REF-8JVSDF-001",
+              "refund_id": "REF-8JVSDF-FF-001",
               "refund_amount": 1285.0,
               "refund_type": "full_fare",
               "processing_days": 7,
@@ -35942,12 +35942,12 @@
         "travel_credits": {},
         "meal_vouchers": {},
         "refunds": {
-          "REF-PZN19G-001": {
+          "REF-PZN19G-FF-001": {
             "confirmation_number": "PZN19G",
             "initiated_date": "2026-08-12",
             "processing_days": 7,
             "refund_amount": 218.4,
-            "refund_id": "REF-PZN19G-001",
+            "refund_id": "REF-PZN19G-FF-001",
             "refund_type": "full_fare",
             "status": "processing"
           }
@@ -36081,7 +36081,7 @@
             "response": {
               "status": "success",
               "confirmation_number": "PZN19G",
-              "refund_id": "REF-PZN19G-001",
+              "refund_id": "REF-PZN19G-FF-001",
               "refund_amount": 218.4,
               "refund_type": "full_fare",
               "processing_days": 7,
@@ -36090,7 +36090,7 @@
           },
           {
             "event_type": "agent_utterance",
-            "utterance": "Your flight has been cancelled, and a full refund of two hundred eighteen dollars and forty cents has been initiated to the original payment method.\n\nThe refund reference is R E F, P Z N one nine G, zero zero one, and it should process within seven business days. Your confirmation number was P Z N one nine G."
+            "utterance": "Your flight has been cancelled, and a full refund of two hundred eighteen dollars and forty cents has been initiated to the original payment method.\n\nThe refund reference is R E F, P Z N one nine G, F F, zero zero one, and it should process within seven business days. Your confirmation number was P Z N one nine G."
           }
         ],
         "conversation_ended": true,
@@ -36793,21 +36793,21 @@
         "travel_credits": {},
         "meal_vouchers": {},
         "refunds": {
-          "REF-Z5OROH-001": {
+          "REF-Z5OROH-FF-001": {
             "confirmation_number": "Z5OROH",
             "initiated_date": "2026-04-18",
             "processing_days": 7,
             "refund_amount": 320.0,
-            "refund_id": "REF-Z5OROH-001",
+            "refund_id": "REF-Z5OROH-FF-001",
             "refund_type": "full_fare",
             "status": "processing"
           },
-          "REF-Z5OROH-002": {
+          "REF-Z5OROH-AF-001": {
             "confirmation_number": "Z5OROH",
             "initiated_date": "2026-04-18",
             "processing_days": 7,
             "refund_amount": 60.0,
-            "refund_id": "REF-Z5OROH-002",
+            "refund_id": "REF-Z5OROH-AF-001",
             "refund_type": "ancillary_fees",
             "status": "processing"
           }
@@ -36973,7 +36973,7 @@
             "response": {
               "status": "success",
               "confirmation_number": "Z5OROH",
-              "refund_id": "REF-Z5OROH-001",
+              "refund_id": "REF-Z5OROH-FF-001",
               "refund_amount": 320.0,
               "refund_type": "full_fare",
               "processing_days": 7,
@@ -36996,7 +36996,7 @@
             "response": {
               "status": "success",
               "confirmation_number": "Z5OROH",
-              "refund_id": "REF-Z5OROH-002",
+              "refund_id": "REF-Z5OROH-AF-001",
               "refund_amount": 60.0,
               "refund_type": "ancillary_fees",
               "processing_days": 7,

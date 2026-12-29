@@ -576,11 +576,11 @@ class MetricsRunner:
         initial_scenario_db = json.loads(initial_db_text)
         final_scenario_db = json.loads(final_db_text)
 
-        # Recompute hashes from the saved DBs rather than trusting the ones stored in result.json:
-        # the expected hash is computed now, so both sides must use the current normalization
-        # (stored hashes from older runs may predate a change in hash_utils).
-        initial_scenario_db_hash = get_dict_hash(initial_scenario_db)
-        final_scenario_db_hash = get_dict_hash(final_scenario_db)
+        # Get hashes from result or compute if needed
+        initial_scenario_db_hash = getattr(result, "initial_scenario_db_hash", None) or get_dict_hash(
+            initial_scenario_db
+        )
+        final_scenario_db_hash = getattr(result, "final_scenario_db_hash", None) or get_dict_hash(final_scenario_db)
 
         # Get expected DB from ground truth (REQUIRED)
         if not hasattr(gt, "expected_scenario_db") or not gt.expected_scenario_db:
