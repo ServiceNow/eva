@@ -939,7 +939,7 @@ def create_rime_realtime_service(
             (eagerness, end_of_turn_timeout_ms, end_of_turn_min_silence_ms,
             interrupt_min_words, interrupt_phrases, acknowledgment_phrases).
     """
-    endpoint = params.get("endpoint")
+    endpoint = params.get("endpoint") or None
     turn_detection = TurnDetection(**params["turn_detection"]) if params.get("turn_detection") else None
     logger.info(f"Using Rime Realtime LLM: {params['model']}, endpoint {endpoint or 'SDK default'}")
     return EvaRimeRealtimeLLMService(

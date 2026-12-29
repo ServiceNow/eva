@@ -4,7 +4,7 @@ import asyncio
 import json
 import wave
 from pathlib import Path
-from unittest.mock import AsyncMock, MagicMock
+from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
@@ -298,3 +298,38 @@ class TestNonInstrumentedRealtimeUserTurns:
         await handlers["on_user_turn_message_added"](None, added)
 
         assert not [e for e in srv.audit_log.transcript if e["message_type"] == "user"]
+
+    @pytest.mark.asyncio
+    async def test_barge_in_keeps_the_start_of_each_user_turn(self, tmp_path):
+        """A caller who barges in again before the flush must not have the earlier text stamped late."""
+        from pipecat.processors.aggregators.llm_response_universal import UserTurnMessageAddedMessage
+
+        srv = _make_server(tmp_path)
+        srv.pipeline_config.pipeline_type = PipelineType.S2S
+        srv.non_instrumented_realtime_llm = True
+        user_aggregator, assistant_aggregator = _HandlerRecorder(), _HandlerRecorder()
+        srv._setup_event_handlers(
+            transport=_HandlerRecorder(),
+            audiobuffer=_HandlerRecorder(),
+            task=MagicMock(turn_tracking_observer=None),
+            user_aggregator=user_aggregator,
+            assistant_aggregator=assistant_aggregator,
+            agent_processor=MagicMock(),
+        )
+        user, bot = user_aggregator.handlers, assistant_aggregator.handlers
+        late = "2026-12-22T10:00:52.700+00:00"  # pipecat's stamp: the latest user-turn start
+
+        async def at(ms, handler, *args):
+            with patch("eva.assistant.pipecat_server.current_timestamp_ms", return_value=str(ms)):
+                await handler(*args)
+
+        await at(1_000, bot["on_assistant_turn_started"], None)  # greeting
+        await at(46_900, user["on_user_turn_started"], None, None)  # caller starts
+        await at(52_300, bot["on_assistant_turn_started"], None)  # Prism replies mid-sentence
+        await at(52_700, user["on_user_turn_started"], None, None)  # caller keeps talking
+        await at(53_000, user["on_user_turn_message_added"], None, UserTurnMessageAddedMessage("first", late))
+        await at(59_000, bot["on_assistant_turn_started"], None)
+        await at(59_300, user["on_user_turn_message_added"], None, UserTurnMessageAddedMessage("second", late))
+
+        user_entries = [e for e in srv.audit_log.transcript if e["message_type"] == "user"]
+        assert [(e["value"], e["timestamp"]) for e in user_entries] == [("first", "46900"), ("second", "52700")]

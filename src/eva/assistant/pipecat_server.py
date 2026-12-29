@@ -791,18 +791,39 @@ class PipecatAssistantServer(AbstractAssistantServer):
             # Non-instrumented realtime services (Ultravox, Gemini Live, Rime) run in pipecat's
             # realtime mode, where message.content is None here; on_user_turn_message_added logs them.
 
+        # Wall-clock starts of user and assistant turns, so a user message written to the context
+        # late (after the caller barged in again) keeps the start of the speech it belongs to.
+        user_turn_starts_ms: list[str] = []
+        assistant_turn_starts_ms: list[str] = []
+
         @user_aggregator.event_handler("on_user_turn_message_added")
         async def on_user_turn_message_added(aggregator, message: UserTurnMessageAddedMessage):
             """Log the user text of non-instrumented realtime services once it reaches the context."""
             if not self.non_instrumented_realtime_llm or not message.content:
                 return
-            timestamp_ms = convert_to_epoch_ms(message.timestamp) if message.timestamp else current_timestamp_ms()
+            # Pipecat stamps the message with the latest user-turn start, which is the wrong turn
+            # when the caller started speaking again before the flush. Use the earliest start not
+            # yet logged since the previous assistant response began, else pipecat's timestamp.
+            cutoff = int(assistant_turn_starts_ms[-2]) if len(assistant_turn_starts_ms) >= 2 else 0
+            candidates = [s for s in user_turn_starts_ms if int(s) > cutoff]
+            if candidates:
+                timestamp_ms = candidates[0]
+            elif message.timestamp:
+                timestamp_ms = convert_to_epoch_ms(message.timestamp)
+            else:
+                timestamp_ms = current_timestamp_ms()
+            user_turn_starts_ms[:] = [s for s in user_turn_starts_ms if int(s) > int(timestamp_ms)]
             self.audit_log.append_user_input(message.content, timestamp_ms=timestamp_ms)
             await self._save_transcript_message_from_turn(role="user", content=message.content, timestamp=timestamp_ms)
 
         @user_aggregator.event_handler("on_user_turn_started")
         async def on_user_turn_started(aggregator, strategy):
             logger.info(f"User turn started (strategy: {strategy.__class__.__name__})")
+            user_turn_starts_ms.append(current_timestamp_ms())
+
+        @assistant_aggregator.event_handler("on_assistant_turn_started")
+        async def on_assistant_turn_started(aggregator):
+            assistant_turn_starts_ms.append(current_timestamp_ms())
 
         # Assistant turn events (for logging)
         @assistant_aggregator.event_handler("on_assistant_turn_stopped")
