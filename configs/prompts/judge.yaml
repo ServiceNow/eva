@@ -702,7 +702,7 @@ judge:
         - Dollar amounts (e.g., $15, $1,285.00)
         - Short alphanumeric codes (e.g., seat numbers like "21C", room numbers, extension numbers)
         - Spelled-out codes (e.g., "Z K three F F W") — verify EVERY letter and digit individually; "K O L T S F" vs "K O L T S S F" is an error
-        - Reference IDs with segments (e.g., REF-8JVSDF-001,  MEAL-FAR0UM-PAX0) — verify each segment; "M E L" vs "M E A L" is an error
+        - Reference IDs with segments (e.g., REF-8JVSDF-FF-001,  MEAL-FAR0UM-PAX0) — verify each segment; "M E L" vs "M E A L" is an error
         - Times (e.g., 3:55 PM, 10:30 AM)
         - Dates (e.g., March 25th, February 3rd)
         - Names (e.g., Mr. Rivera, Rodriguez)
@@ -805,7 +805,7 @@ judge:
         - Domain-specific record identifiers (e.g., flight numbers like SkyWay 410, ticket/incident numbers like INC-4821, employee IDs like EMP-092)
         - Dollar amounts (e.g., $15, $1,285.00) — "fifteen" vs "fifty" matters
         - Short alphanumeric codes (e.g., seat numbers like 21C, room codes like B-204, extension numbers like x4521)
-        - Reference/voucher IDs (e.g., REF-8JVSDF-001) — verify each segment is distinguishable
+        - Reference/voucher IDs (e.g., REF-8JVSDF-FF-001) — verify each segment is distinguishable
         - Times (e.g., 3:55 PM, 10:30 AM)
         - Dates (e.g., March 25th, February 3rd)
         - Names (e.g., Mr. Rivera, Rodriguez)

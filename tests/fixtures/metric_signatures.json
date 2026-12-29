@@ -55,15 +55,15 @@
   },
   "SpeechFidelityMetric": {
     "name": "agent_speech_fidelity",
-    "prompt_hash": "0ad14ef1e4a7",
-    "source_hash": "b780d5d6ba3e",
-    "version": "v0.5"
+    "prompt_hash": "962ebeb7af03",
+    "source_hash": "14079d7d32ea",
+    "version": "v0.6"
   },
   "TTSFidelityMetric": {
     "name": "tts_fidelity",
-    "prompt_hash": "334261014777",
-    "source_hash": "37a85a3402ad",
-    "version": "v0.4"
+    "prompt_hash": "437cb5c9a5ee",
+    "source_hash": "1a0ad163ae43",
+    "version": "v0.5"
   },
   "TaskCompletion": {
     "name": "task_completion",
