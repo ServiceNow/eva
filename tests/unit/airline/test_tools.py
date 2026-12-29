@@ -1584,8 +1584,48 @@ def test_process_refund_success(sample_db):
 
     assert result["status"] == "success"
     assert result["refund_amount"] == 350.0
-    assert result["refund_id"] == "REF-ABC123-001"
+    assert result["refund_id"] == "REF-ABC123-FF-001"
     assert result["processing_days"] == 7
+
+
+def test_process_refund_id_independent_of_issue_order(sample_db):
+    """Issuing fare and ancillary refunds in either order gives the same final refunds table."""
+    fare = {"confirmation_number": "ABC123", "refund_amount": 289.0, "refund_type": "full_fare"}
+    ancillary = {"confirmation_number": "ABC123", "refund_amount": 69.0, "refund_type": "ancillary_fees"}
+
+    db_a = copy.deepcopy(sample_db)
+    process_refund(fare, db_a, call_index=1)
+    process_refund(ancillary, db_a, call_index=2)
+
+    db_b = copy.deepcopy(sample_db)
+    process_refund(ancillary, db_b, call_index=1)
+    process_refund(fare, db_b, call_index=2)
+
+    assert db_a["refunds"] == db_b["refunds"]
+    assert set(db_a["refunds"]) == {"REF-ABC123-FF-001", "REF-ABC123-AF-001"}
+
+
+def test_process_refund_same_type_gets_distinct_ids(sample_db):
+    """A second refund of the same type gets the next counter, not the same ID."""
+    params = {"confirmation_number": "ABC123", "refund_amount": 69.0, "refund_type": "ancillary_fees"}
+    r1 = process_refund(params, sample_db, call_index=1)
+    r2 = process_refund(params, sample_db, call_index=2)
+
+    assert r1["refund_id"] == "REF-ABC123-AF-001"
+    assert r2["refund_id"] == "REF-ABC123-AF-002"
+    assert len(sample_db["refunds"]) == 2
+
+
+def test_process_refund_counter_ignores_failed_calls(sample_db):
+    """A rejected call before a successful one does not shift the refund ID."""
+    bad = process_refund(
+        {"confirmation_number": "NOPE99", "refund_amount": 10.0, "refund_type": "full_fare"}, sample_db, call_index=1
+    )
+    assert bad["status"] == "error"
+    ok = process_refund(
+        {"confirmation_number": "ABC123", "refund_amount": 350.0, "refund_type": "full_fare"}, sample_db, call_index=2
+    )
+    assert ok["refund_id"] == "REF-ABC123-FF-001"
 
 
 def test_transfer_to_agent_success(sample_db):
@@ -1870,13 +1910,13 @@ def test_flow_irrops_cancel_and_refund(fresh_db):
         call_index=1,
     )
     assert result["status"] == "success"
-    assert result["refund_id"] == "REF-CONF02-001"
+    assert result["refund_id"] == "REF-CONF02-FF-001"
     assert result["processing_days"] == 7
 
     # Step 8: verify refund stored in db
-    assert "REF-CONF02-001" in db["refunds"]
-    assert db["refunds"]["REF-CONF02-001"]["refund_amount"] == 280.0
-    assert db["refunds"]["REF-CONF02-001"]["initiated_date"] == "2026-02-19"
+    assert "REF-CONF02-FF-001" in db["refunds"]
+    assert db["refunds"]["REF-CONF02-FF-001"]["refund_amount"] == 280.0
+    assert db["refunds"]["REF-CONF02-FF-001"]["initiated_date"] == "2026-02-19"
 
 
 def test_flow_irrops_rebook_no_fees(fresh_db):
@@ -2117,8 +2157,8 @@ def test_flow_cancel_both_legs_reservation_fully_cancelled(fresh_db):
     )
     assert result_r1["status"] == "success"
     assert result_r2["status"] == "success"
-    assert result_r1["refund_id"] == "REF-CONF04-001"
-    assert result_r2["refund_id"] == "REF-CONF04-002"
+    assert result_r1["refund_id"] == "REF-CONF04-PF-001"
+    assert result_r2["refund_id"] == "REF-CONF04-PF-002"
     assert result_r1["refund_id"] != result_r2["refund_id"]
 
     # Both refunds stored in db

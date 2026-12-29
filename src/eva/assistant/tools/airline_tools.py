@@ -1207,6 +1207,14 @@ def cancel_reservation(params: dict, db: dict, call_index: int) -> dict:
     }
 
 
+_REFUND_TYPE_CODES: dict[str, str] = {
+    "full_fare": "FF",
+    "partial_fare": "PF",
+    "taxes_only": "TX",
+    "ancillary_fees": "AF",
+}
+
+
 def process_refund(params: dict, db: dict, call_index: int) -> dict:
     """Process a refund for a cancelled or eligible reservation.
 
@@ -1239,13 +1247,23 @@ def process_refund(params: dict, db: dict, call_index: int) -> dict:
             "message": f"Refund amount must be greater than 0, got {refund_amount}",
         }
 
-    # Compute refund ID
-    refund_id = f"REF-{confirmation_number}-{str(call_index).zfill(3)}"
+    # Compute refund ID: keyed by refund type plus a per-(reservation, type) counter, not by call index,
+    # so the final state doesn't depend on the order the agent issues different refund types in.
+    refunds = db.setdefault("refunds", {})
+    type_code = _REFUND_TYPE_CODES[refund_type]
+    seq = 1 + sum(
+        1
+        for r in refunds.values()
+        if r.get("confirmation_number") == confirmation_number and r.get("refund_type") == refund_type
+    )
+    refund_id = f"REF-{confirmation_number}-{type_code}-{str(seq).zfill(3)}"
+    while refund_id in refunds:
+        seq += 1
+        refund_id = f"REF-{confirmation_number}-{type_code}-{str(seq).zfill(3)}"
     processing_days = 7
 
     # Mutations (if enabled)
     # Add refund to database
-    refunds = db.setdefault("refunds", {})
     refunds[refund_id] = {
         "refund_id": refund_id,
         "confirmation_number": confirmation_number,
