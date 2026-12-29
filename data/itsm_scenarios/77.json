@@ -53,20 +53,6 @@
       "status": "active",
       "warranty_expiration": "2026-09-10"
     },
-    "AST-MON-193844": {
-      "asset_tag": "AST-MON-193844",
-      "asset_type": "monitor",
-      "assigned_employee_id": "EMP057382",
-      "lifecycle_status": "current",
-      "manufacturer": "Dell",
-      "model": "UltraSharp U2720D",
-      "os": null,
-      "purchase_date": "2024-03-05",
-      "serial_number": "CN09M27Y384401",
-      "size": "27-inch",
-      "status": "active",
-      "warranty_expiration": "2027-03-05"
-    },
     "AST-MON-300455": {
       "asset_tag": "AST-MON-300455",
       "asset_type": "monitor",
@@ -340,7 +326,7 @@
           "pending_request_id": null
         },
         "monitor_bundle": {
-          "current_asset_tag": "AST-MON-193844",
+          "current_asset_tag": null,
           "pending_request": false,
           "pending_request_id": null
         }

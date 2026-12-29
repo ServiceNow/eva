@@ -435,7 +435,7 @@ def attempt_account_unlock(params, db, call_index):
             "status": "error",
             "error_type": "cannot_unlock_security_hold",
             "lock_reason": reason,
-            "message": f"Account on {p.target_system} is under {reason.replace('_', ' ')}. This cannot be unlocked from the service desk. Offer to transfer the caller to a live agent; security will contact them separately.",
+            "message": f"Account on {p.target_system} is under {reason.replace('_', ' ')}. This cannot be unlocked from the service desk. Security will contact the caller separately.",
         }
     acct_status["locked"] = False
     acct_status["lock_reason"] = None
@@ -1390,8 +1390,8 @@ def check_ergonomic_assessment(params, db, call_index):
     if not a or a.get("status") != "completed":
         return {
             "status": "error",
-            "error_type": "assessment_required",
-            "message": "No completed ergonomic assessment. Complete one at occupational health portal.",
+            "error_type": "assessment_not_found",
+            "message": "No completed ergonomic assessment on file.",
         }
     return {
         "status": "success",

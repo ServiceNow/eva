@@ -143,7 +143,7 @@ TicketNumberStr = Annotated[
     ),
 ]
 AssetTagStr = Annotated[
-    str, Field(pattern=r"^AST-[A-Z]{3}-\d{6}$", description="AST-XXX-NNNNNN", examples=["AST-LPT-284719"])
+    str, Field(pattern=r"^AST-[A-Z]{3}-\d{6}$", description="AST-XXX-NNNNNN", examples=["AST-LPT-000000"])
 ]
 LicenseAssignmentIdStr = Annotated[
     str, Field(pattern=r"^LASGN-\d{6}$", description="LASGN-NNNNNN", examples=["LASGN-048271"])
@@ -269,7 +269,7 @@ AffectedSystemStr = Annotated[
     Field(
         pattern=r"^(active_directory|sso_identity|email_exchange|vpn_gateway|erp_oracle|crm_platform|hr_portal|code_repository|ci_cd_pipeline|file_storage|print_service|vpn|wifi|ethernet|AST-[A-Z]{3}-\d{6})$",
         description="Affected system ID: service name, network type (vpn/wifi/ethernet), or asset tag",
-        examples=["email_exchange", "vpn", "AST-LPT-284719"],
+        examples=["email_exchange", "vpn", "AST-LPT-000000"],
     ),
 ]
 
@@ -422,7 +422,7 @@ class RoomEquipment(StrEnum):
     projector = "projector"
     whiteboard = "whiteboard"
     video_conferencing = "video_conferencing"
-    display_screen = "display_screen"
+    display = "display"
     speakerphone = "speakerphone"
 
 
@@ -620,7 +620,7 @@ class SubmitHardwareRequestParams(BaseModel):
                 raise ValueError(
                     "current_asset_tag is required when request_type is laptop_replacement "
                     "(except when justification is lost_or_stolen). "
-                    "Add 'current_asset_tag' with the format AST-XXX-NNNNNN (e.g. AST-LPT-284719)."
+                    "Add 'current_asset_tag' with the format AST-XXX-NNNNNN (e.g. AST-LPT-000000)."
                 )
             if self.justification == LaptopReplacementReason.lost_or_stolen.value:
                 # lost_or_stolen reports the stolen device; tag is passed through if provided, else None.

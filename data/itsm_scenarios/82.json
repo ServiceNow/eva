@@ -23,7 +23,7 @@
     }
   },
   "active_outages": {
-    "email": {
+    "email_exchange": {
       "affected_user_count": 3,
       "affected_users": [
         "EMP081122",
@@ -31,7 +31,7 @@
         "EMP070001"
       ],
       "description": "Corporate email service outage affecting multiple users across engineering.",
-      "service_name": "email",
+      "service_name": "email_exchange",
       "status": "investigating",
       "ticket_number": "INCb694f2f27d3b"
     }
@@ -632,11 +632,11 @@
   },
   "interactions": {},
   "known_errors": {
-    "email": {
+    "email_exchange": {
       "created_date": "2026-07-27",
       "known_error_id": "KE-1044",
       "root_cause": "Mail routing service regression under investigation",
-      "service_name": "email",
+      "service_name": "email_exchange",
       "summary": "Intermittent mail routing failure after edge transport update",
       "workaround": null
     }
@@ -700,7 +700,7 @@
   },
   "tickets": {
     "INCb694f2f27d3b": {
-      "affected_system": "email",
+      "affected_system": "email_exchange",
       "category": "service_outage",
       "created_date": "2026-07-27",
       "employee_id": "EMP081122",
