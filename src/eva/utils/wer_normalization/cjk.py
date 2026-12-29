@@ -173,6 +173,8 @@ class _LoanwordMapper:
         return self._standard[_compact_name(m.group())]
 
     def __call__(self, s: str) -> str:
+        if not self._native:  # empty lexicon: the regexes would match the empty string
+            return s
         s = self._latin_re.sub(self._latin_replacement, s)
         return self._native_re.sub(lambda m: self._native[m.group()], s)
 

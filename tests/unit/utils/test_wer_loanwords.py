@@ -41,3 +41,9 @@ def test_mapper_without_word_boundaries(tmp_path, monkeypatch):
     mapper = cjk._LoanwordMapper("zh", "", "")
     assert mapper("飞往Chicago的航班") == "飞往芝加哥的航班"
     assert mapper("我用微軟的软件") == "我用微软的软件"
+
+
+def test_mapper_with_empty_lexicon_leaves_text_unchanged(tmp_path, monkeypatch):
+    _write_lexicon(tmp_path / "zh_loanwords.json", {})
+    monkeypatch.setattr(cjk, "CONFIGS_DIR", tmp_path)
+    assert cjk._LoanwordMapper("zh", "", "")("飞往Chicago的航班") == "飞往Chicago的航班"

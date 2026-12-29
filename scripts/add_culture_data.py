@@ -2029,6 +2029,9 @@ async def _generate_loanwords(
         generated = {k: v for k, v in generated.items() if not any(spell(n).lower() == k for n in v)}
 
     merged = {**generated, **existing}
+    if not merged:
+        logger.warning(f"No loanwords found for {language_name} — not writing {out.name}")
+        return
     new = generated
     native_words = list(
         dict.fromkeys(
