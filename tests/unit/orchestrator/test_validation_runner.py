@@ -1,13 +1,15 @@
 """Tests for ValidationRunner."""
 
+import json
 from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
+from eva.assistant.base_server import RECORD_INVALID_REASON
 from eva.metrics.runner import MetricsRunResult
 from eva.models.results import MetricScore, RecordMetrics
-from eva.orchestrator.validation_runner import GATE_METRIC, ValidationResult, ValidationRunner
+from eva.orchestrator.validation_runner import GATE_METRIC, LLM_METRICS, ValidationResult, ValidationRunner
 from tests.unit.conftest import make_evaluation_record
 from tests.unit.metrics.conftest import make_metric_score
 
@@ -313,6 +315,32 @@ class TestRunValidation:
         assert results["record_1"].failed_metrics == []
         assert calls[0]["metric_names"] == [GATE_METRIC]
         assert GATE_METRIC not in calls[1]["metric_names"]
+
+    @pytest.mark.asyncio
+    async def test_unscoreable_result_is_not_finished_even_if_the_gate_passes(self, validation_runner, temp_dir):
+        """A resumed run can find a record_invalid result.json from an interrupted run."""
+        for record_id, reason in [("record_1", RECORD_INVALID_REASON), ("record_2", "goodbye")]:
+            record_dir = temp_dir / "records" / record_id
+            record_dir.mkdir(parents=True)
+            (record_dir / "result.json").write_text(json.dumps({"conversation_ended_reason": reason}))
+        gate_metrics = _gate_result({"record_1": _gate_score(), "record_2": _gate_score()})
+        # MetricsRunner.run() also returns untargeted records with a metrics.json on disk,
+        # so record_1 comes back with passing verdicts although it was not judged.
+        llm_metrics = {
+            record_id: RecordMetrics(
+                record_id=record_id,
+                metrics={name: _make_score(name, 1.0) for name in LLM_METRICS},
+            )
+            for record_id in ("record_1", "record_2")
+        }
+        patcher, calls = _patch_runners(gate_metrics, llm_metrics)
+
+        with patcher:
+            results = await validation_runner.run_validation()
+
+        assert results["record_1"] == ValidationResult(passed=False)
+        assert results["record_2"].passed
+        assert calls[1]["record_ids"] == ["record_2"]
 
     @pytest.mark.asyncio
     async def test_some_fail(self, validation_runner):
