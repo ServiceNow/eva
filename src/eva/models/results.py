@@ -81,7 +81,7 @@ class BackChannel(BaseModel):
     sound: str = Field(..., description="Sound bank name it came from, e.g. back_channel")
     phrase: str = Field(..., description="Pre-rendered phrase or clip name played")
     agent_turn: int = Field(..., description="0-based index of the agent turn it was played over")
-    heard_seconds: float = Field(
+    line_seconds: float = Field(
         ..., description="Seconds of the agent's line heard so far in that turn: where in the line it landed"
     )
     timestamp_ms: int = Field(..., description="Unix time (ms) its first frame went on the wire")

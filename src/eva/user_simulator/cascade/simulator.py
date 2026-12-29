@@ -918,7 +918,7 @@ class CascadeUserSimulator(AbstractUserSimulator):
         sends it without any speech start/stop signal, so nothing marks it as the caller interrupting.
         """
         phrase, pcm = sound.cache.pick()
-        agent_turn, heard_seconds = self._caller_turns, self._line_audio.seconds
+        agent_turn, line_seconds = self._caller_turns, self._line_audio.seconds
         try:
             started_at, ended_at = await asyncio.wait_for(
                 self._audio_interface.play_back_channel(pcm),
@@ -933,7 +933,7 @@ class CascadeUserSimulator(AbstractUserSimulator):
             sound=sound.name,
             phrase=phrase,
             agent_turn=agent_turn,
-            heard_seconds=heard_seconds,
+            line_seconds=line_seconds,
             timestamp_ms=int(started_at * 1000),
             duration_ms=(ended_at - started_at) * 1000.0,
         )

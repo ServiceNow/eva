@@ -643,7 +643,7 @@ class CascadeSimulatorConfig(BaseModel):
         "timing, not content. Forced decisions always fire. None disables it.",
     )
     max_barge_in_gap_ms: float | None = Field(
-        1200,
+        1000,
         gt=0,
         description="Silence between a barge-in's opener and its reply past which the call fails and is rerun: "
         "a caller who cuts in and then says nothing is no longer a realistic barge-in, and a live call cannot "

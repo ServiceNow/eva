@@ -2449,7 +2449,7 @@ async def test_sound_is_played_and_tracked_where_it_landed(tmp_path, monkeypatch
         "sound": "back_channel",
         "phrase": "Mhm.",
         "agent_turn": 3,
-        "heard_seconds": pytest.approx(2.0),
+        "line_seconds": pytest.approx(2.0),
         "timestamp_ms": 100_000,
         "duration_ms": pytest.approx(400.0),
     }
