@@ -15,6 +15,14 @@ ORDER_INDEPENDENT_LIST_FIELDS: set[str] = {
     "asset_recoveries",
 }
 
+# Top-level tables keyed by an ID built from a per-tool call counter (e.g. REF-{conf}-{call_index}),
+# mapped to the field that repeats that ID inside each record. The ID depends on the order the agent
+# made the calls in, not on the resulting state, so these tables are compared as an unordered set of
+# records with the ID field dropped.
+CALL_ORDER_KEYED_TABLES: dict[str, str] = {
+    "refunds": "refund_id",
+}
+
 
 def hash_file(path: Path) -> str:
     """SHA-256 of file contents.
@@ -86,6 +94,31 @@ def normalize_for_comparison(obj: Any) -> Any:
     return obj
 
 
+def _normalize_call_order_keyed_tables(db: dict) -> dict:
+    """Replace each table in CALL_ORDER_KEYED_TABLES with a sorted list of its records, ID field dropped.
+
+    Args:
+        db: Scenario database (top level)
+
+    Returns:
+        Shallow copy of db with those tables replaced; other tables are left as they are
+    """
+    out = dict(db)
+    for table, id_field in CALL_ORDER_KEYED_TABLES.items():
+        records = out.get(table)
+        if not isinstance(records, dict):
+            continue
+        stripped = [
+            {k: v for k, v in record.items() if k != id_field} if isinstance(record, dict) else record
+            for record in records.values()
+        ]
+        out[table] = sorted(
+            (normalize_for_comparison(r) for r in stripped),
+            key=lambda x: json.dumps(x, sort_keys=True, default=str),
+        )
+    return out
+
+
 def get_dict_hash(obj: dict) -> str:
     """Compute SHA-256 hash of a dictionary.
 
@@ -104,6 +137,8 @@ def get_dict_hash(obj: dict) -> str:
         Hexadecimal SHA-256 hash string
     """
     obj_for_hash = {k: v for k, v in obj.items() if k != "session"} if isinstance(obj, dict) else obj
+    if isinstance(obj_for_hash, dict):
+        obj_for_hash = _normalize_call_order_keyed_tables(obj_for_hash)
     normalized = normalize_for_comparison(obj_for_hash)
     serialized = json.dumps(normalized, sort_keys=True, default=str, separators=(",", ":"))
     return hashlib.sha256(serialized.encode()).hexdigest()
@@ -128,6 +163,9 @@ def compute_db_diff(expected_db: dict, actual_db: dict) -> dict:
           - For each modified record: field-level changes
     """
     diff: dict[str, Any] = {"tables_added": [], "tables_removed": [], "tables_modified": {}}
+
+    expected_db = _normalize_call_order_keyed_tables(expected_db)
+    actual_db = _normalize_call_order_keyed_tables(actual_db)
 
     expected_tables = set(expected_db.keys())
     actual_tables = set(actual_db.keys())

@@ -1,5 +1,7 @@
 """Tests for hash normalization in eva.utils.hash_utils."""
 
+import json
+
 from eva.utils.hash_utils import compute_db_diff, get_dict_hash, normalize_for_comparison
 
 DB_A = {
@@ -295,3 +297,74 @@ class TestOrderIndependentLists:
         a = {"session": {"otp_auth": True}, "requests": {}}
         b = {"session": {"otp_auth": False}, "requests": {}}
         assert get_dict_hash(a) == get_dict_hash(b)
+
+
+# ---------------------------------------------------------------------------
+# Tables keyed by call-order IDs (refunds)
+# ---------------------------------------------------------------------------
+
+
+def _refund(refund_id: str, refund_type: str, amount: float) -> dict:
+    return {
+        "refund_id": refund_id,
+        "confirmation_number": "ABC123",
+        "refund_amount": amount,
+        "refund_type": refund_type,
+        "processing_days": 7,
+        "initiated_date": "2026-09-10",
+        "status": "processing",
+    }
+
+
+DB_REFUNDS_FARE_FIRST = {
+    "reservations": {"ABC123": {"confirmation_number": "ABC123"}},
+    "refunds": {
+        "REF-ABC123-001": _refund("REF-ABC123-001", "full_fare", 289),
+        "REF-ABC123-002": _refund("REF-ABC123-002", "ancillary_fees", 69),
+    },
+}
+
+DB_REFUNDS_ANCILLARY_FIRST = {
+    "reservations": {"ABC123": {"confirmation_number": "ABC123"}},
+    "refunds": {
+        "REF-ABC123-001": _refund("REF-ABC123-001", "ancillary_fees", 69),
+        "REF-ABC123-002": _refund("REF-ABC123-002", "full_fare", 289),
+    },
+}
+
+
+class TestCallOrderKeyedTables:
+    def test_hash_matches_when_refunds_issued_in_other_order(self):
+        assert get_dict_hash(DB_REFUNDS_FARE_FIRST) == get_dict_hash(DB_REFUNDS_ANCILLARY_FIRST)
+
+    def test_diff_empty_when_refunds_issued_in_other_order(self):
+        diff = compute_db_diff(DB_REFUNDS_FARE_FIRST, DB_REFUNDS_ANCILLARY_FIRST)
+        assert diff["tables_modified"] == {}
+
+    def test_hash_differs_for_different_refund_amount(self):
+        other = {
+            **DB_REFUNDS_FARE_FIRST,
+            "refunds": {
+                "REF-ABC123-001": _refund("REF-ABC123-001", "full_fare", 289),
+                "REF-ABC123-002": _refund("REF-ABC123-002", "ancillary_fees", 70),
+            },
+        }
+        assert get_dict_hash(DB_REFUNDS_FARE_FIRST) != get_dict_hash(other)
+        assert "refunds" in compute_db_diff(DB_REFUNDS_FARE_FIRST, other)["tables_modified"]
+
+    def test_hash_differs_for_extra_duplicate_refund(self):
+        """A duplicate refund must still count, even though IDs are ignored."""
+        dup = {
+            **DB_REFUNDS_FARE_FIRST,
+            "refunds": {
+                **DB_REFUNDS_FARE_FIRST["refunds"],
+                "REF-ABC123-003": _refund("REF-ABC123-003", "ancillary_fees", 69),
+            },
+        }
+        assert get_dict_hash(DB_REFUNDS_FARE_FIRST) != get_dict_hash(dup)
+
+    def test_input_not_mutated(self):
+        before = json.dumps(DB_REFUNDS_FARE_FIRST, sort_keys=True)
+        get_dict_hash(DB_REFUNDS_FARE_FIRST)
+        compute_db_diff(DB_REFUNDS_FARE_FIRST, DB_REFUNDS_ANCILLARY_FIRST)
+        assert json.dumps(DB_REFUNDS_FARE_FIRST, sort_keys=True) == before
