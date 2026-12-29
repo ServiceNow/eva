@@ -85,7 +85,7 @@ pip install -e ".[dev]"
 **Required:**
 - `OPENAI_API_KEY` (or another LLM provider): Powers the assistant LLM and text judge metrics
 - `EVA_MODEL_LIST`: Model deployments that reference your API key (see `.env.example`). Also configurable via `--model-list` CLI flag. Only used for regular LLMs.
-- User simulation: `ELEVENLABS_API_KEY` (streaming STT) and `CARTESIA_API_KEY` (TTS) for the default cascade caller, plus a caller LLM deployment in `EVA_MODEL_LIST`
+- User simulation: `ELEVENLABS_API_KEY` (streaming STT) and `CARTESIA_API_KEY` (TTS) for the default cascade caller, plus a caller LLM deployment in `EVA_MODEL_LIST`. Its interruptions (on by default) also need `GEMINI_API_KEY` or `GOOGLE_API_KEY` (decisions) and `OPENAI_API_KEY` (barge-in replies)
 - STT/TTS API key and model: Passed via `EVA_MODEL__STT_PARAMS` / `EVA_MODEL__TTS_PARAMS` (default provider is Cartesia)
 
 **For all metrics:**
@@ -134,6 +134,15 @@ The **cascade caller** is the default user simulator. It chains three independen
 - **TTS** (`EVA_USER_SIMULATOR__TTS_MODEL`) and the female/male voice IDs use Cartesia. Requires `CARTESIA_API_KEY`.
 
 The cascade caller supports behavior, background-noise, and connection-degradation perturbations, and writes `user_simulator_events.jsonl`.
+
+**Interruptions and back-channels.** While the agent speaks, the caller can cut in. Interrupt decisions and barge-in replies work on the agent's audio directly, so a slower, more accurate STT can handle regular turns without slowing barge-ins down.
+
+- **Decision**: every `INTERRUPTION_POLL_SECONDS`, a Gemini Decisions API model (`EVA_USER_SIMULATOR__INTERRUPTION_MODEL`) hears the line so far, along with the caller's goal and the conversation, and returns P(interrupt). The caller barges in when that is at least `INTERRUPTION_MIN_PROBABILITY` and the decision took under `INTERRUPTION_MAX_DECISION_MS`. Barge-ins are limited by `INTERRUPTION_FIRST_TURN`, `INTERRUPTION_MIN_SECONDS`, `INTERRUPTION_COOLDOWN_SECONDS` and `INTERRUPTION_MAX_PER_CALL`.
+- **Reply**: a pre-rendered opener ("Oh, actually-") plays at once while an OpenAI Realtime model (`EVA_USER_SIMULATOR__BARGE_IN_MODEL`, text only) writes the rest. That model has been hearing the line since it began, and the caller's TTS voice speaks its reply. `INTERRUPTION_CACHING` (on by default) warms the reply's prompt cache on each turn where a barge-in could happen: replies are faster, at extra token cost. A barge-in that leaves more than `MAX_BARGE_IN_GAP_MS` of silence after the opener fails the call, which is then rerun.
+- **Back-channels**: short sounds ("mhm") from `data/sound_bank` play over long agent lines, about once every `BACK_CHANNEL_MEAN_SECONDS`. They never become a turn or appear in the transcript.
+- **Testing**: `FORCED_INTERRUPTION_EVERY_TURNS` forces a barge-in on every Nth agent turn to exercise the barge-in path, whatever the decision model says. Leave it unset for official runs.
+
+All settings take the `EVA_USER_SIMULATOR__` prefix and are described in `.env.example`. `evaluation_summary.json` reports barge-in and back-channel statistics (counts, decision and reply latencies). Each record's `user_simulator_usage.json` holds the caller's billable usage (tokens, audio seconds, characters) per component, and the run summary totals them under `user_simulator_usage`.
 
 Two alternative callers are available via `EVA_USER_SIMULATOR__PROVIDER`:
 
@@ -333,6 +342,7 @@ EVA evaluates agents using a **bot-to-bot audio architecture** — no human list
 output/<run_id>/
 ├── config.json              # Run configuration snapshot
 ├── results.csv              # Quick results table
+├── evaluation_summary.json  # Run statistics, incl. caller barge-ins and usage
 ├── metrics_summary.json     # Aggregate metrics (after metrics run)
 ├── metrics_summary.csv      # Per-category metrics breakdown
 └── records/<record_id>/
@@ -344,6 +354,7 @@ output/<run_id>/
     ├── audit_log.json       # Complete interaction log
     ├── pipecat_logs.jsonl   # Pipecat framework events
     ├── user_simulator_events.jsonl # Provider-neutral caller events
+    ├── user_simulator_usage.json   # Cascade caller billable usage
     └── metrics.json         # Per-record metric scores and details
 ```
 

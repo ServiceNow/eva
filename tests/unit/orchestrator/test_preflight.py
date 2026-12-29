@@ -28,6 +28,7 @@ _BASE_ENV = {
     "ELEVENLABS_API_KEY": "test_key",
     "CARTESIA_API_KEY": "test_key",
     "OPENAI_API_KEY": "test_key",
+    "GOOGLE_API_KEY": "test_key",
 }
 
 

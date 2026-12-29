@@ -526,11 +526,13 @@ DEFAULT_CASCADE_SIMULATOR_MODEL = "gpt-6.1-sol"
 
 
 class CascadeSimulatorConfig(BaseModel):
-    """Caller built from independently chosen streaming STT, LLM, and TTS models."""
+    """Caller built from independently chosen STT, LLM, and TTS models, with audio-native barge-ins."""
 
     provider: Literal["cascade"] = "cascade"
     stt: Literal["openai", "elevenlabs"] = Field(
-        "openai", description="Streaming STT provider for the assistant's audio."
+        "elevenlabs",
+        description="STT provider for the assistant's audio. Only each segment's final transcript is used, for the "
+        "caller's turn history; barge-in decisions and replies hear the audio itself.",
     )
     stt_model: str | None = Field(
         None,
@@ -543,13 +545,16 @@ class CascadeSimulatorConfig(BaseModel):
             "deployment if the caller's params need to differ from the assistant under test or the judges."
         ),
     )
-    barge_in_model: str | None = Field(
-        None,
-        description="Caller LLM deployment (via EVA_MODEL_LIST) that writes barge-in replies. None uses model.",
+    barge_in_model: str = Field(
+        "gpt-realtime-2.1",
+        description="OpenAI Realtime model that writes barge-in replies (text only; the caller's TTS voice speaks "
+        "them). Each agent line gets a session that hears the line's audio as it is spoken, so the reply starts "
+        "right after the opener. Called directly with OPENAI_API_KEY, not via EVA_MODEL_LIST.",
     )
     interruption_model: str = Field(
-        "gpt-6-luna",
-        description="OpenAI model for the barge-in decisions (Decisions API), called directly with OPENAI_API_KEY.",
+        "gemini-decision-2",
+        description="Gemini Decisions API model for the barge-in decisions, which hear the agent's line as audio. "
+        "Called directly with GEMINI_API_KEY or GOOGLE_API_KEY, not via EVA_MODEL_LIST.",
     )
     tts: Literal["cartesia"] = Field("cartesia", description="TTS provider for the caller's speech.")
     tts_model: str = Field("sonic-3.6", description="TTS model.")
@@ -558,12 +563,18 @@ class CascadeSimulatorConfig(BaseModel):
     interruptions: bool = Field(
         True,
         description="Let the caller barge in on the agent's line when the decision model says interrupt. "
-        "Decisions (and OPENAI_API_KEY) are needed only while this is on.",
+        "Decisions (and GEMINI_API_KEY or GOOGLE_API_KEY) are needed only while this is on.",
     )
-    interruption_min_updates: int = Field(
-        6,
+    interruption_poll_seconds: float = Field(
+        1.0,
+        gt=0,
+        description="How often, while the agent speaks, a barge-in decision is requested (on the line's audio so "
+        "far) and back-channel sounds roll.",
+    )
+    interruption_min_seconds: float = Field(
+        2.0,
         ge=0,
-        description="Transcript updates at the start of each agent turn that are never interrupted; "
+        description="Seconds of agent speech at the start of each agent turn that are never interrupted; "
         "no decision is requested for them.",
     )
     interruption_first_turn: int = Field(
@@ -572,51 +583,63 @@ class CascadeSimulatorConfig(BaseModel):
         description="Agent turns at the start of the call that are never interrupted (0-based index of the "
         "first that can be); no decision is requested during them.",
     )
-    interruption_cooldown_updates: int = Field(
-        10,
+    interruption_cooldown_seconds: float = Field(
+        3.0,
         ge=0,
-        description="Transcript updates after a barge-in before the next decision.",
+        description="Seconds of agent speech after a barge-in before the next decision.",
     )
     interruption_max_per_call: int | None = Field(
         8, ge=0, description="Barge-ins per call, after which no decision is requested. None disables it."
     )
+    interruption_caching: bool = Field(
+        True,
+        description="Warm the barge-in reply model's prompt cache as each interruptible agent turn's session opens. "
+        "Costs ~3.6k uncached input tokens per such turn and makes barge-in reply text arrive ~100ms sooner at "
+        "p50 and ~400ms at p90. Turn off to save money on unofficial runs.",
+    )
+    interruption_history_turns: int | None = Field(
+        None,
+        ge=1,
+        description="Most recent turns of history each barge-in decision reads (the goal and the line's audio are "
+        "always sent in full). None sends the whole conversation.",
+    )
     back_channel: Annotated[list[str], NoDecode] = Field(
         ["back_channel"],
-        description="Sounds (names in data/sound_bank) played over the agent's line as transcript updates "
-        'accumulate, with no reply generated: a short pre-rendered "mhm", a cough, and so on. Each is a '
+        description="Sounds (names in data/sound_bank) played over the agent's line as it goes on, with no "
+        'reply generated: a short pre-rendered "mhm", a cough, and so on. Each is a '
         "phrases.json (phrases by language code) rendered in the caller's voice and/or male/ and female/ folders of WAVs. A comma-separated "
         "env value is accepted; empty disables them.",
     )
-    back_channel_ramp_updates: int = Field(
-        250,
-        ge=1,
-        description="Sets how often back-channel sounds play: a sound's chance per transcript update is its "
-        "updates since it last played over this, capped at 0.5, and it cannot play below 0.2. Higher is rarer.",
+    back_channel_mean_seconds: float = Field(
+        8.0,
+        gt=0,
+        description="Sets how often back-channel sounds play: a few seconds into the agent's line, a sound's "
+        "chance per poll is the poll interval over this. Higher is rarer.",
     )
     forced_interruption_every_turns: int | None = Field(
         None,
         ge=1,
         description=(
-            "Test plumbing: on every Nth agent turn, treat the decision for the "
-            "forced_interruption_after_updates-th transcript update (or a later one) as interrupt, whatever the "
+            "Test plumbing: on every Nth agent turn, treat the first decision after "
+            "forced_interruption_after_seconds of agent speech (and any later one) as interrupt, whatever the "
             "decision model said. The decision is still requested and logged as usual. None disables it."
         ),
     )
-    forced_interruption_after_updates: int = Field(
-        15, ge=1, description="Transcript updates into a forced turn before its decisions are forced."
+    forced_interruption_after_seconds: float = Field(
+        5.0, gt=0, description="Seconds of agent speech into a forced turn before its decisions are forced."
     )
     interruption_min_probability: float = Field(
-        0.85,
+        0.6,
         ge=0,
         le=1,
         description="An interrupt verdict fires only when the decision model's P(interrupt) is at least this; "
         "the choice alone is not enough. Forced decisions always fire.",
     )
     interruption_max_decision_ms: float | None = Field(
-        700,
+        800,
         gt=0,
         description="An interrupt verdict whose decision took longer than this does not fire: the caller would cut "
-        "in late, after what prompted it. The reply is always written from the latest transcript, so this guards "
+        "in late, after what prompted it. The reply always hears the line's audio up to the barge-in, so this guards "
         "timing, not content. Forced decisions always fire. None disables it.",
     )
     max_barge_in_gap_ms: float | None = Field(
@@ -631,7 +654,7 @@ class CascadeSimulatorConfig(BaseModel):
     def _resolve_stt_model(self) -> "CascadeSimulatorConfig":
         if self.stt_model is None:
             self.stt_model = "gpt-live-transcribe" if self.stt == "openai" else "scribe_v2_realtime"
-        # The caller must hear the assistant as it speaks; batch models can't support interruptions.
+        # The caller transcribes over a realtime session (finals only), so batch models are not accepted.
         elif self.stt == "elevenlabs" and not self.stt_model.endswith("_realtime"):
             raise ValueError(f"Cascade caller requires a streaming STT model, got {self.stt_model!r}")
         elif self.stt == "openai" and self.stt_model.startswith("scribe"):
@@ -652,8 +675,11 @@ class CascadeSimulatorConfig(BaseModel):
     def _require_provider_keys(self) -> "CascadeSimulatorConfig":
         keys = {"OPENAI_API_KEY" if self.stt == "openai" else "ELEVENLABS_API_KEY", "CARTESIA_API_KEY"}
         if self.interruptions:
-            keys.add("OPENAI_API_KEY")  # the Decisions API is called directly, not via EVA_MODEL_LIST
+            keys.add("OPENAI_API_KEY")  # barge-in replies come from the Realtime API, called directly
         missing = sorted(key for key in keys if not os.environ.get(key))
+        # The Decisions API is called directly, not via EVA_MODEL_LIST.
+        if self.interruptions and not (os.environ.get("GEMINI_API_KEY") or os.environ.get("GOOGLE_API_KEY")):
+            missing.append("GEMINI_API_KEY or GOOGLE_API_KEY")
         if missing:
             raise ValueError(f"The cascade user simulator requires {', '.join(missing)} to be set.")
         return self

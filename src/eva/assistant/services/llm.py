@@ -26,6 +26,16 @@ _TRANSIENT_STREAM_ERROR_CODES = frozenset({"server_error", "vector_store_timeout
 _INCOMPLETE_FINISH_REASONS = {"max_output_tokens": "length"}
 
 
+def _cached_tokens(usage: Any, details_field: str) -> int | None:
+    """Prompt tokens served from the provider's prompt cache, or None when the usage does not report it.
+
+    ``details_field`` is ``prompt_tokens_details`` (Chat Completions) or ``input_tokens_details`` (Responses API).
+    """
+    details = getattr(usage, details_field, None) if usage else None
+    cached = details.get("cached_tokens") if isinstance(details, dict) else getattr(details, "cached_tokens", None)
+    return cached if isinstance(cached, int) else None
+
+
 class LiteLLMClient:
     """Universal LLM client using LiteLLM.
 
@@ -369,6 +379,7 @@ class LiteLLMClient:
                         reasoning_tokens = getattr(details, "reasoning_tokens", 0) or 0
                 stats = {
                     "prompt_tokens": getattr(usage, "prompt_tokens", 0) if usage else 0,
+                    "cached_tokens": _cached_tokens(usage, "prompt_tokens_details"),
                     "completion_tokens": getattr(usage, "completion_tokens", 0) if usage else 0,
                     "reasoning_tokens": reasoning_tokens,
                     "finish_reason": getattr(full.choices[0], "finish_reason", "unknown"),
@@ -530,6 +541,7 @@ class LiteLLMClient:
 
         stats = {
             "prompt_tokens": getattr(usage, "input_tokens", 0) if usage else 0,
+            "cached_tokens": _cached_tokens(usage, "input_tokens_details"),
             "completion_tokens": getattr(usage, "output_tokens", 0) if usage else 0,
             "reasoning_tokens": reasoning_tokens,
             "finish_reason": getattr(response, "status", "completed"),

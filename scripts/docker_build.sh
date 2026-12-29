@@ -3,7 +3,11 @@ set -euo pipefail
 
 IMAGE="${1:?Missing image tag. Usage: $0 <image:tag> [--push]}"
 PUSH="${2:-}"
-shift 2>/dev/null || true
+shift
+# Consume --push so it isn't forwarded to `docker build`; other extra args are.
+if [[ "$PUSH" == "--push" ]]; then
+  shift
+fi
 
 GIT_COMMIT_SHA=$(git rev-parse HEAD)
 GIT_BRANCH=$(git branch --show-current)

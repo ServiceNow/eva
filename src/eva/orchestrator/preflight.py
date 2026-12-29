@@ -24,6 +24,7 @@ from collections.abc import Awaitable, Coroutine
 from dataclasses import dataclass
 from typing import Any
 
+from openai import AsyncOpenAI
 from pipecat.frames.frames import (
     EndFrame,
     ErrorFrame,
@@ -47,9 +48,10 @@ from eva.assistant.services.llm import LiteLLMClient
 from eva.metrics.registry import get_global_registry
 from eva.models.config import CascadeSimulatorConfig, PipelineType, RunConfig, get_model_alias_from_params
 from eva.orchestrator.validation_runner import LLM_METRICS
-from eva.user_simulator.cascade.interruptor import DecisionsInterruptor
+from eva.user_simulator.cascade.interruptor import WARM_UP_AUDIO, DecisionsInterruptor
+from eva.user_simulator.cascade.realtime_reply import session_config as realtime_session_config
 from eva.user_simulator.cascade.stt import create_caller_stt
-from eva.user_simulator.cascade.tts import CartesiaStreamingTTS
+from eva.user_simulator.cascade.tts import CartesiaTTS
 from eva.utils.llm_client import LLMClient
 from eva.utils.logging import get_logger
 
@@ -57,6 +59,8 @@ logger = get_logger(__name__)
 
 # 0.3s of 16 kHz mono 16-bit silence — enough to make a streaming STT service open its
 # connection (and reveal an auth failure) without depending on actual speech content.
+REALTIME_PROBE_TIMEOUT_SECONDS = 20.0
+"""Connect and configure the barge-in Realtime session; a probe that never hears back must not hang preflight."""
 _SILENCE_SAMPLE_RATE = 16000
 _SILENCE_PCM = b"\x00\x00" * (_SILENCE_SAMPLE_RATE // 3)
 
@@ -176,15 +180,28 @@ async def _probe_user_sim_llm(sim: CascadeSimulatorConfig) -> tuple[bool, str]:
 
 
 async def _probe_user_sim_barge_in_llm(sim: CascadeSimulatorConfig) -> tuple[bool, str]:
-    client = LiteLLMClient(model=sim.barge_in_model)
-    await client.complete([{"role": "user", "content": "ping"}], max_retries=0)
-    return True, ""
+    """Configure a Realtime session as barge-in replies do (text out, mu-law in) and wait for it to be accepted."""
+    try:
+        async with asyncio.timeout(REALTIME_PROBE_TIMEOUT_SECONDS):
+            connection = await AsyncOpenAI().realtime.connect(model=sim.barge_in_model).enter()
+            try:
+                await connection.session.update(session=realtime_session_config("ping"))
+                async for event in connection:
+                    if event.type == "session.updated":
+                        return True, ""
+                    if event.type == "error":
+                        return False, event.error.message
+            finally:
+                await connection.close()
+    except TimeoutError:
+        return False, f"Realtime session not configured within {REALTIME_PROBE_TIMEOUT_SECONDS:.0f}s"
+    return False, "Realtime session closed before it was configured"
 
 
 async def _probe_user_sim_decisions(sim: CascadeSimulatorConfig) -> tuple[bool, str]:
     interruptor = DecisionsInterruptor(sim.interruption_model)
     try:
-        await interruptor.decide("Ping.", [], "Hello.")
+        await interruptor.decide("Ping.", [], WARM_UP_AUDIO)
     finally:
         await interruptor.close()
     return True, ""
@@ -200,9 +217,10 @@ async def _probe_user_sim_stt(sim: CascadeSimulatorConfig, language: str) -> tup
 
 
 async def _probe_user_sim_tts(sim: CascadeSimulatorConfig, language: str) -> tuple[bool, str]:
-    tts = CartesiaStreamingTTS(sim.tts_model, language=language)
+    tts = CartesiaTTS(sim.tts_model, language=language)
     try:
-        await tts.warm_up(sim.female_voice)
+        async for _ in tts.stream("Okay.", voice_id=sim.female_voice):
+            pass
     finally:
         await tts.close()
     return True, ""
@@ -264,7 +282,7 @@ async def _run_preflight(config: RunConfig) -> list[ProbeResult]:
     if isinstance(sim := config.user_simulator, CascadeSimulatorConfig):
         language = config.language.value
         probes.append(("USER_SIM_LLM", sim.model, _probe_user_sim_llm(sim)))
-        if sim.interruptions and sim.barge_in_model and sim.barge_in_model != sim.model:
+        if sim.interruptions:
             probes.append(("USER_SIM_BARGE_IN_LLM", sim.barge_in_model, _probe_user_sim_barge_in_llm(sim)))
         if sim.interruptions:
             probes.append(("USER_SIM_DECISIONS", sim.interruption_model, _probe_user_sim_decisions(sim)))

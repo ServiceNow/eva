@@ -50,6 +50,8 @@ class BargeIn:
     p_interrupt: float
     forced: bool = False
     """Fired by forced_interruption_every_turns, whatever the decision model said."""
+    missed_ms: float | None = None
+    """Agent speech that arrived after the decision's audio snapshot, before the barge-in fired."""
     opener: str = ""
     opener_at: float = 0.0
     """The opener went out: queued, then moved to its first frame on the wire by ``opener_on_wire``."""
@@ -57,6 +59,12 @@ class BargeIn:
     heard: str = ""
     """What the reply was written from: everything heard when the opener started."""
     content: str = ""
+    text_at: float | None = None
+    """First reply text arrived from the reply model."""
+    text_done_at: float | None = None
+    """The reply model finished: all of the reply's text has been handed to TTS."""
+    first_chunk_at: float | None = None
+    """First reply chunk of any kind (silent included) arrived from TTS."""
     audible_at: float | None = None
     """First audible reply chunk arrived from TTS."""
 
@@ -78,6 +86,8 @@ class BargeIn:
         """
         if self.audible_at is not None:
             return chunk
+        if self.first_chunk_at is None:
+            self.first_chunk_at = now
         loud = loud_windows(chunk)
         if not loud:
             return b""
@@ -89,12 +99,22 @@ class BargeIn:
     def record(self) -> BargeInRecord:
         opener_end = self.opener_at + self.opener_ms / 1000.0
         gap_ms = None if self.audible_at is None else max(MIN_GAP_MS, (self.audible_at - opener_end) * 1000.0)
+
+        def since_opener(at: float | None) -> float | None:
+            return None if at is None else (at - self.opener_at) * 1000.0
+
         return BargeInRecord(
             heard=self.heard,
+            missed_ms=self.missed_ms,
             opener=self.opener,
             content=self.content,
             p_interrupt=self.p_interrupt,
             forced=self.forced,
             decision_ms=self.decision_ms,
             gap_ms=gap_ms,
+            opener_ms=self.opener_ms,
+            first_text_ms=since_opener(self.text_at),
+            text_done_ms=since_opener(self.text_done_at),
+            first_chunk_ms=since_opener(self.first_chunk_at),
+            first_audio_ms=since_opener(self.audible_at),
         )

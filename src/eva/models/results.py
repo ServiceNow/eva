@@ -36,20 +36,39 @@ class LatencyStats(BaseModel):
 
 
 class BargeInRecord(BaseModel):
-    """One live barge-in by the cascade caller: what it heard and missed, and how fast it reacted."""
+    """One live barge-in by the cascade caller: what it heard, and how fast it reacted."""
 
-    heard: str = Field(..., description="Agent speech the reply was written from")
-    spoken: str | None = Field(
-        None, description="Agent's text up to where it was interrupted, from the audit log; None if not found"
+    heard: str = Field(
+        ...,
+        description="Final transcript of the agent's line up to the barge-in. The reply heard that line as audio, "
+        "so this is what went into the caller's history, not what the reply was written from",
     )
-    missed: str | None = Field(None, description="Spoken words after the last one in heard: said but not in the reply")
-    missed_words: int | None = Field(None, description="Word count of missed")
+    missed_ms: float | None = Field(
+        None,
+        description="Agent speech the decision did not hear: what was said between its audio snapshot and the "
+        "barge-in firing. The reply hears all of it",
+    )
     opener: str = Field(..., description="Pre-rendered opener played on the verdict")
     content: str = Field(..., description="Reply spoken after the opener")
     p_interrupt: float = Field(..., description="Decision model's P(interrupt)")
     forced: bool = Field(False, description="Fired by forced_interruption_every_turns, not the decision model")
     decision_ms: float = Field(..., description="Decision request -> verdict")
     gap_ms: float | None = Field(None, description="Silence between the opener ending and the reply's first audio")
+    opener_ms: float | None = Field(None, description="Length of the opener played")
+    first_text_ms: float | None = Field(
+        None, description="Opener start -> the reply model's first text (the reply is requested as the opener starts)"
+    )
+    text_done_ms: float | None = Field(
+        None, description="Opener start -> the reply model finished, so TTS had all of the reply's text"
+    )
+    first_chunk_ms: float | None = Field(
+        None,
+        description="Opener start -> the reply's first TTS chunk of any kind; first_audio_ms minus this is leading "
+        "silence, and this minus first_text_ms is TTS latency",
+    )
+    first_audio_ms: float | None = Field(
+        None, description="Opener start -> the reply's first audible audio from TTS; minus first_text_ms is TTS time"
+    )
 
 
 class BackChannel(BaseModel):
@@ -62,7 +81,9 @@ class BackChannel(BaseModel):
     sound: str = Field(..., description="Sound bank name it came from, e.g. back_channel")
     phrase: str = Field(..., description="Pre-rendered phrase or clip name played")
     agent_turn: int = Field(..., description="0-based index of the agent turn it was played over")
-    heard: str = Field(..., description="Agent speech heard so far in that turn: where in the line it landed")
+    line_seconds: float = Field(
+        ..., description="Seconds of the agent's line heard so far in that turn: where in the line it landed"
+    )
     timestamp_ms: int = Field(..., description="Unix time (ms) its first frame went on the wire")
     duration_ms: float = Field(..., description="How long the phrase played")
 

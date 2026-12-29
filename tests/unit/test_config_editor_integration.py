@@ -55,6 +55,7 @@ def _load_isolated(env_file: Path) -> RunConfig:
         "ELEVENLABS_API_KEY": "test_key",
         "CARTESIA_API_KEY": "test_key",
         "OPENAI_API_KEY": "test_key",
+        "GOOGLE_API_KEY": "test_key",
     }
     with patch.dict(os.environ, env, clear=True):
         return RunConfig(_env_file=env_file, _cli_parse_args=False)
