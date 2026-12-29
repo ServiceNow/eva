@@ -116,8 +116,8 @@ class ValidationRunner:
 
             gate_passed_set = set(gate_passed)
             for record_id, record_metrics in metrics_run.all_metrics.items():
-                # run() also returns records it did not judge (read from disk for aggregation);
-                # their verdicts were decided above and must not be overwritten.
+                # run() also returns unjudged records that have a metrics.json on disk. Skip them,
+                # or old judge scores there could overwrite a rejection and pass the record.
                 if record_id not in ids_to_judge:
                     continue
                 vr = self._evaluate_record(record_id, record_metrics, LLM_METRICS)
