@@ -19,6 +19,10 @@ Check out our [roadmap and current limitations](https://servicenow.github.io/eva
 
 Go to our [Quick Start](README.md) section in the README to get set up.
 
+## How to Submit Leaderboard Results
+
+To have your own system listed on the leaderboard, follow [Submitting Third-Party Results](SUBMITTING_RESULTS.md).
+
 ## How to Submit a Bug Report
 
 [Open an issue on GitHub](https://github.com/ServiceNow/eva/issues/new/choose) and select "Bug report". If you are not sure whether it is a bug or not, submit an issue and we will be able to help you.
