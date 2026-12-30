@@ -3,17 +3,18 @@
 import asyncio
 import json
 from types import SimpleNamespace
+from unittest.mock import MagicMock
 
 import pytest
 
+from eva.assistant.delegation_server import ASSISTANT_TURN_QUIET_MS, MAX_STEP_RETRIES, RATE_LIMIT_RETRY_DELAYS_S
 from eva.assistant.muse_realtime_voice_server import (
     DEFAULT_URL,
-    MAX_STEP_RETRIES,
-    RATE_LIMIT_RETRY_DELAYS_S,
     MuseRealtimeVoiceAssistantServer,
     _MuseConnection,
     _session_access_token,
 )
+from eva.assistant.openai_realtime_server import _AssistantResponseState
 
 TOOLS = [{"type": "function", "name": "get_reservation", "description": "d", "parameters": {"type": "object"}}]
 
@@ -56,14 +57,25 @@ class _Frames:
 def _bare_server(**s2s_params) -> MuseRealtimeVoiceAssistantServer:
     srv = object.__new__(MuseRealtimeVoiceAssistantServer)
     srv._model = "muse-realtime-voice-1.0"
-    srv._system_prompt = "You are an airline agent."
-    srv._realtime_tools = TOOLS
+    srv._frontend_instructions = "FRONTEND"
+    srv._backend_instructions = "BACKEND"
+    srv._delegation_tools = TOOLS
+    srv._optional_params = {}
+    srv._delegation_started = {}
     srv.pipeline_config = SimpleNamespace(s2s_params={"api_key": "secret", "model": srv._model, **s2s_params})
+    srv._delegation_model = srv._delegation_param("model") or srv._default_delegation_model
+    srv._delegation_reasoning_effort = (
+        srv._delegation_param("reasoning_effort") or srv._default_delegation_reasoning_effort
+    )
+    srv._delegation_parallel_tool_calls = srv._default_parallel_tool_calls
     srv._access_token = "secret"
     srv._retry_tasks = set()
     srv._fw_log = None
     srv.audit_log = _Recorder()
-    srv._delegations_with_outputs = set()
+    srv._pending_calls = {}
+    srv._held_turn = None
+    srv._write_after_current_response = False
+    srv._assistant_state = _AssistantResponseState()
     srv._step_retries = {}
     srv._session_id = "abc"
     srv._event_log_path = None
@@ -76,16 +88,16 @@ def _logged(path):
 
 def test_event_log_keeps_both_directions_and_skips_audio(tmp_path):
     srv = _bare_server()
-    srv._event_log_path = tmp_path / "muse_events.jsonl"
-    srv._log_event("server", {"type": "response.output_audio.delta", "delta": "AAAA"})
-    srv._log_event("server", {"type": "response.output_audio_transcript.done", "transcript": "Hi."})
-    srv._log_event("client", {"type": "input_audio_buffer.append", "audio": "AAAA"})
-    srv._log_event("client", {"type": "response.create"})
+    srv._event_log_path = tmp_path / "provider_events.jsonl"
+    srv._log_provider_event("server", {"type": "response.output_audio.delta", "delta": "AAAA"})
+    srv._log_provider_event("server", {"type": "response.output_audio_transcript.done", "transcript": "Hi."})
+    srv._log_provider_event("client", {"type": "input_audio_buffer.append", "audio": "AAAA"})
+    srv._log_provider_event("client", {"type": "response.create"})
     user_item = {
         "type": "conversation.item.added",
         "item": {"id": "m1", "role": "user", "content": [{"type": "audio", "audio": "AAAA", "transcript": "Hi."}]},
     }
-    srv._log_event("server", user_item)
+    srv._log_provider_event("server", user_item)
     entries = _logged(srv._event_log_path)
     assert [(e["dir"], e["event"]["type"]) for e in entries] == [
         ("server", "response.output_audio_transcript.done"),
@@ -99,7 +111,7 @@ def test_event_log_keeps_both_directions_and_skips_audio(tmp_path):
 
 async def test_handshake_is_logged_without_the_secret(tmp_path):
     srv = _bare_server()
-    srv._event_log_path = tmp_path / "muse_events.jsonl"
+    srv._event_log_path = tmp_path / "provider_events.jsonl"
     ws = _Conn()
     await srv._send_handshake(SimpleNamespace(send=ws.send))
     assert json.loads(ws.sent[0])["authorization"] == {"access_token": "secret"}
@@ -128,7 +140,7 @@ def test_handshake_has_ember_max_defaults():
     assert handshake["model"] == "muse-realtime-voice-1.0"
     assert handshake["authorization"] == {"access_token": "secret"}
     session = handshake["session"]
-    assert session["instructions"] == "You are an airline agent."
+    assert session["instructions"] == "FRONTEND"
     assert session["audio"]["input"]["format"] == {"type": "audio/pcm", "rate": 24000}
     assert session["audio"]["output"]["voice"] == "jade"
     responses = session["delegation"]["responses"]
@@ -136,11 +148,12 @@ def test_handshake_has_ember_max_defaults():
     assert responses["model"] == "muse-ember-1.0"
     assert responses["reasoning"] == {"effort": "max"}
     assert responses["tools"] == TOOLS
-    assert responses["instructions"].endswith("\n\nYou are an airline agent.")
+    assert responses["instructions"] == "BACKEND"
 
 
-def test_handshake_takes_backend_and_voice_overrides():
-    srv = _bare_server(backend_model="muse-wonder-1.0", backend_reasoning_effort="high", voice="zuck")
+@pytest.mark.parametrize("prefix", ["delegation", "backend"])
+def test_handshake_takes_delegation_and_voice_overrides(prefix):
+    srv = _bare_server(**{f"{prefix}_model": "muse-wonder-1.0", f"{prefix}_reasoning_effort": "high"}, voice="zuck")
     session = srv._build_handshake()["session"]
     assert session["delegation"]["responses"]["model"] == "muse-wonder-1.0"
     assert session["delegation"]["responses"]["reasoning"] == {"effort": "high"}
@@ -171,7 +184,8 @@ async def test_greeting_is_a_developer_instruction_then_a_response():
                 "content": [
                     {
                         "type": "input_text",
-                        "text": "Say this to the user, word for word:\n\nHello! How can I help you today?",
+                        "text": "The call has just connected. Greet the caller now by saying, word for word: "
+                        "Hello! How can I help you today?",
                     }
                 ],
             },
@@ -322,14 +336,20 @@ async def test_delegations_are_logged_as_gpt_live_logs_them():
     assert written == [("delegation", {"frame": "delegation", "delegation_id": "d1", "response_id": None})]
 
 
-async def test_superseded_step_with_outputs_is_not_continued():
+async def test_superseded_step_with_tool_calls_is_not_continued():
     srv = _bare_server()
-    srv._delegations_with_outputs = {"d1"}
+
+    async def execute_tool(name, arguments):
+        return {"status": "success"}
+
+    srv.execute_tool = execute_tool
     conn = _Conn()
-    await srv._handle_delegation_event(
-        {"type": "delegation.response.done", "delegation_id": "d1", "status": "superseded"}, conn
-    )
-    assert conn.sent == [] and srv._delegations_with_outputs == set()
+    for event in [
+        {"type": "delegation.tool_call", "delegation_id": "d1", "call_id": "c1", "name": "get_reservation"},
+        {"type": "delegation.response.done", "delegation_id": "d1", "status": "superseded"},
+    ]:
+        await srv._handle_delegation_event(event, conn)
+    assert conn.sent == [] and srv._pending_calls == {}
 
 
 async def test_speech_events_go_to_the_openai_handlers_and_delegate_calls_do_not():
@@ -365,7 +385,7 @@ async def test_rate_limited_steps_back_off_then_give_up(monkeypatch):
     async def no_wait(delay):
         delays.append(delay)
 
-    monkeypatch.setattr("eva.assistant.muse_realtime_voice_server.asyncio.sleep", no_wait)
+    monkeypatch.setattr("eva.assistant.delegation_server.asyncio.sleep", no_wait)
     srv = _bare_server()
     conn = _Conn()
     limited = {
@@ -379,3 +399,84 @@ async def test_rate_limited_steps_back_off_then_give_up(monkeypatch):
     await asyncio.gather(*srv._retry_tasks)
     assert delays == list(RATE_LIMIT_RETRY_DELAYS_S)
     assert conn.sent == [{"type": "delegation.response.create"}] * len(RATE_LIMIT_RETRY_DELAYS_S)
+
+
+def _turn_server():
+    """A bare server whose audit log and framework log record the assistant turns written."""
+    srv = _bare_server()
+    srv.audit_log = MagicMock()
+    srv._fw_log = MagicMock()
+    srv._held_turn = None
+    srv._write_after_current_response = False
+    srv._assistant_state = _AssistantResponseState()
+    srv._user_speaking = False
+    srv.user_audio_buffer = bytearray()
+    srv.assistant_audio_buffer = bytearray()
+    srv._bot_speaking = False
+    srv._user_turn = None
+    srv._audio_interface_speech_start_ts = None
+    srv._next_turn_id = 0
+    srv._user_turns_by_item_id = {}
+    return srv
+
+
+def _written(srv):
+    return [c.args[0] for c in srv.audit_log.append_assistant_output.call_args_list]
+
+
+async def test_an_acknowledgement_and_the_backend_answer_are_one_turn_until_the_caller_speaks():
+    srv = _turn_server()
+    srv._write_assistant_turn("Let me check that.", "1000")
+    srv._write_assistant_turn("Your flight leaves at nine.", "3000")
+    assert _written(srv) == []  # the turn may still continue
+    await srv._on_speech_started(SimpleNamespace(item_id="u1"))
+    assert _written(srv) == ["Let me check that. Your flight leaves at nine."]
+    assert srv.audit_log.append_assistant_output.call_args.kwargs["timestamp_ms"] == "1000"
+    srv._fw_log.turn_end.assert_called_once()
+
+
+async def test_a_tool_call_splits_the_turn():
+    srv = _turn_server()
+
+    async def execute_tool(name, arguments):
+        return {"status": "success"}
+
+    srv.execute_tool = execute_tool
+    srv._write_assistant_turn("Let me look that up.", "1000")
+    tool_call = {"type": "delegation.tool_call", "delegation_id": "d1", "call_id": "c1", "name": "get_reservation"}
+    await srv._handle_delegation_event(tool_call, _Conn())
+    srv._write_assistant_turn("I found it.", "3000")
+    srv._write_held_turn()
+    assert _written(srv) == ["Let me look that up.", "I found it."]
+
+
+async def test_a_tool_call_during_a_response_ends_the_turn_with_that_response():
+    srv = _turn_server()
+    srv.execute_tool = lambda name, arguments: asyncio.sleep(0, {"status": "success"})
+    srv._assistant_state.responding = True
+    tool_call = {"type": "delegation.tool_call", "delegation_id": "d1", "call_id": "c1", "name": "get_reservation"}
+    await srv._handle_delegation_event(tool_call, _Conn())
+    srv._write_assistant_turn("Let me look that up.", "1000")
+    assert _written(srv) == ["Let me look that up."]
+
+
+async def test_an_interrupted_response_joins_the_held_turn():
+    srv = _turn_server()
+    srv._write_assistant_turn("Let me check that.", "1000")
+    srv._assistant_state.responding = True
+    srv._assistant_state.transcript_parts = ["Your flight"]
+    srv._assistant_state.first_audio_wall_ms = "3000"
+    await srv._on_speech_started(SimpleNamespace(item_id="u1"))
+    assert _written(srv) == ["Let me check that. Your flight [interrupted]"]
+    assert srv.audit_log.append_assistant_output.call_args.kwargs["timestamp_ms"] == "1000"
+    srv._fw_log.turn_end.assert_called_once_with(was_interrupted=True)
+
+
+@pytest.mark.parametrize(("gap_ms", "turns"), [(ASSISTANT_TURN_QUIET_MS - 1, 1), (ASSISTANT_TURN_QUIET_MS, 2)])
+def test_a_quiet_gap_between_responses_splits_the_turn_as_gpt_live_does(gap_ms, turns):
+    srv = _turn_server()
+    srv._write_assistant_turn("Let me check that.", "1000")
+    srv._held_turn.end_ms = 5000
+    srv._write_assistant_turn("Your flight leaves at nine.", str(5000 + gap_ms))
+    srv._write_held_turn()
+    assert len(_written(srv)) == turns

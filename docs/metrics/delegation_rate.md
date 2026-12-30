@@ -1,6 +1,6 @@
 # Delegation Rate
 
-> **Diagnostic Metric**: How often does the frontend voice model hand a user turn to the backend model? Reported only for frameworks with explicit delegation (currently `openai_live`) — not used in final pass/fail scores, and neither a high nor a low rate is good or bad by itself.
+> **Diagnostic Metric**: How often does the frontend voice model hand a user turn to the backend model? Reported only for frameworks with explicit delegation (servers built on `DelegationAssistantServer`: currently `openai_live` and `muse_realtime_voice`) — not used in final pass/fail scores, and neither a high nor a low rate is good or bad by itself.
 
 ## Overview
 

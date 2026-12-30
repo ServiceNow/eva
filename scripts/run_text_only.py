@@ -618,8 +618,6 @@ async def run_record(
     tool_params, tool_responses = extract_tool_params_and_responses(turns_with_tools)
 
     agent_instructions = raw_agent_config.get("instructions", "")
-    if record.agent_override and record.agent_override.instructions:
-        agent_instructions = record.agent_override.instructions
 
     metric_context = MetricContext(
         record_id=record.id,
