@@ -6,9 +6,10 @@ import jiwer
 import pytest
 
 from eva.utils.wer_normalization.code_switch import (
-    _first_devanagari_vowel,
-    devanagari_key,
+    _first_native_vowel,
+    native_key,
     phonetic_match,
+    phonetic_rules,
     reconcile_code_switch,
     tag_token,
 )
@@ -178,13 +179,13 @@ def test_plan_examples(ref, hyp, strict, after, english):
     ],
 )
 def test_phonetic_match(ref_word, hyp_word):
-    assert phonetic_match(ref_word, hyp_word)
+    assert phonetic_match(ref_word, hyp_word, "hi")
 
 
 @pytest.mark.parametrize("latin,deva", [("booking", "बुकिंग"), ("march", "मार्च"), ("confirmation", "कन्फर्मेशन")])
 def test_phonetic_match_works_in_both_directions(latin, deva):
-    assert phonetic_match(deva, latin)
-    assert phonetic_match(latin, deva)
+    assert phonetic_match(deva, latin, "hi")
+    assert phonetic_match(latin, deva, "hi")
 
 
 @pytest.mark.parametrize(
@@ -216,7 +217,7 @@ def test_phonetic_match_works_in_both_directions(latin, deva):
     ],
 )
 def test_phonetic_no_match(ref_word, hyp_word):
-    assert not phonetic_match(ref_word, hyp_word)
+    assert not phonetic_match(ref_word, hyp_word, "hi")
 
 
 @pytest.mark.parametrize(
@@ -313,11 +314,12 @@ def test_english_view_rescues_next_to_a_lexicon_word(ref, hyp, rescued):
 )
 def test_romanized_hindi_counts_as_correct(deva, latin):
     # Hindi written in Latin script by the STT is the same word: the phonetic matcher accepts it.
-    assert phonetic_match(deva, latin)
+    assert phonetic_match(deva, latin, "hi")
 
 
 def test_nukta_does_not_hide_first_vowel_or_inherent_vowel():
-    assert _first_devanagari_vowel("फ़ोन") == "o"
-    assert _first_devanagari_vowel("ज़ूम") == "uo"
+    rules = phonetic_rules("hi")
+    assert _first_native_vowel("फ़ोन", rules) == "o"
+    assert _first_native_vowel("ज़ूम", rules) == "uo"
     # the inherent vowel after a nukta consonant keeps a repeated consonant apart
-    assert devanagari_key("ज़जर") == "jjr"
+    assert native_key("ज़जर", rules) == "jjr"
