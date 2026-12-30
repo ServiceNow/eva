@@ -964,9 +964,7 @@ class MetricsRunner:
                 if not attempt_scores:
                     continue
 
-                result = compute_pass_at_k_for_scores(
-                    metric_name, attempt_scores, threshold, min(num_draws, len(attempt_scores))
-                )
+                result = compute_pass_at_k_for_scores(metric_name, attempt_scores, threshold, num_draws)
                 if result is not None:
                     record_results[metric_name] = result
 

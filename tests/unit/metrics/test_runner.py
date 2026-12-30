@@ -141,6 +141,32 @@ class TestMetricsRunner:
     """Tests for MetricsRunner.run() behavioral contract."""
 
     @pytest.mark.asyncio
+    async def test_aggregate_only_requires_k_trials_per_metric(self, tmp_path):
+        """A missing metric in one trial must not turn pass@2 into pass@1 for that scenario."""
+        scores = {
+            "complete/trial_0": 0.0,
+            "complete/trial_1": 0.0,
+            "partial/trial_0": 1.0,
+            "partial/trial_1": None,
+        }
+        run_dir = _setup_run_dir(tmp_path, list(scores))
+        for record_id, score in scores.items():
+            metrics = {"faithfulness": _ms("faithfulness")}
+            if score is not None:
+                metrics["task_completion"] = _ms("task_completion", score)
+            _write_metrics_json(run_dir / "records" / record_id, record_id, metrics)
+
+        await MetricsRunner.run_aggregate_only(run_dir, num_draws=2)
+
+        per_metric = json.loads((run_dir / "metrics_summary.json").read_text())["per_metric"]
+        completion = per_metric["task_completion"]
+        assert completion["count"] == 3
+        assert completion["pass_k"]["count"] == 1
+        assert completion["pass_k"]["pass_at_k"] == 0.0
+        assert completion["pass_k"]["pass_power_k_observed"] == 0.0
+        assert per_metric["faithfulness"]["pass_k"]["count"] == 2
+
+    @pytest.mark.asyncio
     async def test_exception_in_one_record_does_not_cancel_others(self, tmp_path):
         """One record failing doesn't prevent other records from completing."""
         record_ids = [f"rec-{i}" for i in range(4)]
