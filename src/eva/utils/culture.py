@@ -40,9 +40,8 @@ _LANGUAGE_ADDENDUM_TEMPLATE = (
     "Always respond to the user in {display_name}, regardless of the instructions"
     " given or tool outputs received. However, tool calls and tool names must always be"
     " done using ascii characters, except parameters like people's first or last names"
-    " which may be in non-ascii, native script. The user may give a name either in native"
-    " script or as a romanized/ascii spelling; pass it to tools exactly as given, in the"
-    " same character set the user used. Names returned in tool responses may likewise be romanized/ascii"
+    " which may be in non-ascii, native script. {name_script_rule}"
+    " Names returned in tool responses may likewise be romanized/ascii"
     " even though the user spoke or wrote their name in native script — this reflects a"
     " backend system that only stores the ascii form. Do not read a romanized name back to"
     " the user verbatim; recognize it as the same name and address the user in their own"
@@ -50,6 +49,20 @@ _LANGUAGE_ADDENDUM_TEMPLATE = (
     " the user. For example, if you are telling the user about a location from a tool"
     " response which says 'Downtown' or 'West Laboratory', this should be translated. Only"
     " distinct item names (e.g. 'IntelliJ') should be kept in their original form."
+)
+
+_DEFAULT_NAME_SCRIPT_RULE = (
+    "The user may give a name either in native script or as a romanized/ascii spelling; pass it"
+    " to tools exactly as given, in the same character set the user used."
+)
+
+# Japanese names are stored only in katakana or romaji, never kanji or hiragana, and a
+# name heard aloud carries no script, so the agent must pick katakana rather than echo one.
+_JAPANESE_NAME_SCRIPT_RULE = (
+    "Japanese names are stored only in katakana or in romaji (Latin letters), never in kanji"
+    " or hiragana. Pass names to tools in full-width katakana only (never half-width), or in Latin"
+    " letters if the user spelled them that way. If the user gives a name in kanji or hiragana, convert it to katakana"
+    " first. If a lookup fails, ask the user to spell the name in katakana or Latin letters."
 )
 
 FIRST_NAME_PLACEHOLDER = "<FIRST_NAME>"
@@ -294,7 +307,11 @@ def get_language_addendum(language: str) -> str | None:
     """Return the agent prompt addendum for the language, or None for English/unknown."""
     if not language or language.lower() in ("en", "english"):
         return None
-    return _LANGUAGE_ADDENDUM_TEMPLATE.format(display_name=LANGUAGE_DISPLAY_NAMES.get(Language(language)))
+    is_japanese = language.lower().split("-")[0] in ("ja", "japanese")
+    return _LANGUAGE_ADDENDUM_TEMPLATE.format(
+        display_name=LANGUAGE_DISPLAY_NAMES.get(Language(language)),
+        name_script_rule=_JAPANESE_NAME_SCRIPT_RULE if is_japanese else _DEFAULT_NAME_SCRIPT_RULE,
+    )
 
 
 @lru_cache(maxsize=1)
