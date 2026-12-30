@@ -280,10 +280,10 @@ def resolve_user_config(
     return _replace_in(copy.deepcopy(user_config), first, last, first_rom, last_rom, phone, comp_first, comp_first_rom)
 
 
-def add_user_language_directive(language: str, language_display_name: str, user_persona: str) -> str | None:
-    """Return the language directive appended to the user-simulator persona.
+def add_user_language_directive(language: str, language_display_name: str, user_persona: str) -> str:
+    """Return the user-simulator persona with the language directive appended.
 
-    Returns None for English (no directive needed). The same string is used both
+    Returns ``user_persona`` unchanged for English (no directive needed). The same string is used both
     at runtime (injected into the simulator persona) and by the judge metric
     (so the judge sees the exact instruction the simulator received).
     """
