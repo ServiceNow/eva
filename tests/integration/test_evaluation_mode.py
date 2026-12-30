@@ -68,7 +68,11 @@ def mock_dataset():
 
 @pytest.fixture
 # The default (cascade) user simulator requires these keys.
-@patch.dict(os.environ, {"ELEVENLABS_API_KEY": "test_key", "CARTESIA_API_KEY": "test_key"}, clear=True)
+@patch.dict(
+    os.environ,
+    {"ELEVENLABS_API_KEY": "test_key", "CARTESIA_API_KEY": "test_key", "OPENAI_API_KEY": "test_key"},
+    clear=True,
+)
 def eval_config(tmp_path):
     """Create a test config for validation mode."""
     return RunConfig(

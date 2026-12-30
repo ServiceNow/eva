@@ -9,12 +9,12 @@ Uses JSON + base64 μ-law encoding (Twilio-style protocol).
 
 import asyncio
 import base64
-import functools
 import json
 import time
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
+from contextlib import suppress
+from dataclasses import dataclass
 
-import numpy as np
 import websockets
 from websockets.protocol import State as WebSocketState
 
@@ -48,25 +48,6 @@ USER_END_DETECTION_DELAY_INTERVALS = 30  # 600ms (30 x 20ms) - longer to avoid s
 # a longer one goes out as real-time silence while the end-of-utterance delay runs.
 USER_UNDERRUN_GRACE_S = 0.1
 USER_CATCHUP_SILENCE_CHUNKS = 0  # Don't send catch-up silence for user - let VAD detect naturally
-USER_TRAILING_SILENCE_CHUNKS = (
-    # Disabled for now (was 100 = 2s). Revisit before re-enabling: see
-    # docs/cascade_simulator_rationale.md discussion on trailing white noise.
-    0
-)
-# The trailing block streamed to the assistant after each user turn is white
-# noise (not pure silence) so some assistant models (e.g. Gemini Live) see a
-# realistic noise floor and emit an end-of-speech signal instead of stalling.
-# The level is an ABSOLUTE full-scale SNR: RMS = 32768 * 10^(-SNR/20). Higher dB
-# = quieter noise. At 45 dB the RMS is ~184 (16-bit), i.e. -45 dBFS, which stays
-# well below assistant VAD speech thresholds so it reads as silence for
-# end-of-speech detection. Lowering this (louder noise) can suppress
-# end-of-speech detection and break turn-taking.
-#
-# NOTE: only the WIRE gets white noise. To keep the saved user_clean track
-# usable for speech-fidelity metrics, we record plain silence for these frames
-# (see _send_to_assistant) — the recording stays aligned in time but unpolluted.
-USER_TRAILING_NOISE_SNR_DB = 45.0
-_FULL_SCALE_RMS = 32768.0  # absolute reference for full-scale 16-bit PCM
 ASSISTANT_CATCHUP_SILENCE_CHUNKS = 10  # 200ms catch-up silence when assistant stops
 FAST_POLL_TIMEOUT_S = 0.005  # 5ms - fast polling during active audio
 NORMAL_POLL_TIMEOUT_S = 0.01  # 10ms - normal polling
@@ -79,23 +60,42 @@ LOG_INTERVAL_AUDIO_RECV = 100  # Log every 100 received chunks
 LOG_INTERVAL_INPUT_STREAM = 4  # Log every 4 input chunks (~1s at 250ms)
 
 
-@functools.cache
-def _white_noise_pcm(
-    chunk_size: int = SEND_CHUNK_SIZE_PCM,
-    snr_db: float = USER_TRAILING_NOISE_SNR_DB,
-) -> bytes:
-    """Return a cached white-noise PCM chunk (16kHz 16-bit mono).
+class _FramePacer:
+    """Real-time schedule for a run of 20ms frames.
 
-    The noise RMS is set to an ABSOLUTE full-scale SNR: ``snr_db`` below full
-    scale, i.e. ``RMS = 32768 * 10^(-snr_db/20)`` (so 20 dB -> -20 dBFS). A
-    single deterministic buffer is generated once per (size, snr) and reused for
-    every frame, so no allocation or RNG work happens inside the streaming loop.
+    Targets are absolute (start + n * interval), so time spent sending does not drift the schedule.
     """
-    n_samples = chunk_size // PCM_SAMPLE_WIDTH
-    target_rms = _FULL_SCALE_RMS * (10 ** (-snr_db / 20.0))
-    rng = np.random.default_rng(0)  # fixed seed -> deterministic, cached buffer
-    samples = rng.normal(0.0, target_rms, size=n_samples)
-    return np.clip(samples, -32768, 32767).astype(np.int16).tobytes()
+
+    def __init__(self, interval: float) -> None:
+        self.interval = interval
+        self.started_at: float | None = None
+        self.sent = 0
+
+    def begin(self, now: float) -> float:
+        """Start a new run at ``now``; returns when its first frame is due."""
+        self.started_at = now
+        self.sent = 0
+        return now
+
+    def reset(self) -> None:
+        self.started_at = None
+        self.sent = 0
+
+    def advance(self) -> float:
+        """Count a sent frame; returns when the next one is due."""
+        assert self.started_at is not None
+        self.sent += 1
+        return self.started_at + self.sent * self.interval
+
+
+@dataclass
+class _IdleFrame:
+    """A frame the caller's line carries while the caller is not in an utterance (see ``_next_idle_frame``)."""
+
+    kind: str
+    send: Callable[[], Awaitable[bool]]
+    recorded_as: tuple[str, ...]
+    """Tracks that get one frame of silence in its place, to stay aligned with the wire."""
 
 
 class BotToBotAudioBridge:
@@ -121,6 +121,8 @@ class BotToBotAudioBridge:
         conversation_done_callback: Callable[[str], None] | None = None,
         perturbator: AudioPerturbator | None = None,
         disconnect_reason: str = "elevenlabs_disconnect",
+        input_chunk_duration: float = INPUT_CHUNK_DURATION,
+        open_mic: bool = False,
     ):
         """Initialize the audio interface.
 
@@ -132,6 +134,11 @@ class BotToBotAudioBridge:
             conversation_done_callback: Optional callback for signaling conversation end
             perturbator: Optional perturbator to apply to user audio before sending
             disconnect_reason: Terminal reason reported when the assistant WebSocket closes unexpectedly.
+            input_chunk_duration: Seconds of assistant audio per input_callback. Each tick holds the
+                audio that arrived during it, so this is also how late the caller can hear it.
+            open_mic: Stream silence to the assistant while it speaks too, like ambient noise does. The
+                assistant records the caller's input contiguously, so a back-channel sent mid-line lands
+                at the start of that line unless the stream before it is continuous.
         """
         self.websocket_uri = websocket_uri
         self.conversation_id = conversation_id
@@ -140,6 +147,8 @@ class BotToBotAudioBridge:
         self.conversation_done_callback = conversation_done_callback
         self._perturbator = perturbator
         self.disconnect_reason = disconnect_reason
+        self.input_chunk_duration = input_chunk_duration
+        self._open_mic = open_mic
 
         self.websocket = None
         self.running = False
@@ -154,10 +163,19 @@ class BotToBotAudioBridge:
         # Track audio timing state
         self._user_audio_active = False  # simulated_user speaking
         self._assistant_audio_active = False  # assistant speaking
+        # A back-channel is playing to the assistant. It is not a user utterance: no start/end events
+        # (see ``play_back_channel``).
+        self._back_channel_active = False
+        self._back_channel_audio = b""  # perturbed PCM still to send
+        self._back_channel_done: asyncio.Future[tuple[float, float]] | None = None
+        self._back_channel_started_at: float | None = None
         self._user_audio_ended_time = None  # Track when user audio ended for silence sending
         self._assistant_audio_ended_time = None  # Track when assistant audio ended for silence sending
         # Assistant utterances started so far; lets a caller tell whether the assistant spoke while it was busy.
         self.assistant_audio_starts = 0
+        # User utterances started so far, and the loop time the latest one's first frame went on the wire.
+        self.user_audio_starts = 0
+        self.user_audio_started_at: float | None = None
         # Loop time of the last real user-audio chunk sent — used to stamp the
         # user audio_end at the actual end (detection lags it by ~600ms).
         self._last_user_audio_send_time: float | None = None
@@ -167,11 +185,6 @@ class BotToBotAudioBridge:
         # no leftover partial chunk (otherwise the partial-chunk detector below
         # never fires, no trailing silence is sent, and S2S assistant VADs stall).
         self._user_turn_complete = False
-
-        # Number of trailing white-noise frames still to stream after a user turn.
-        # Set (non-blocking) by _on_user_audio_end and drained one frame per
-        # real-time tick by _send_to_assistant, so the send loop never blocks.
-        self._pending_trailing_noise_chunks = 0
 
         # Shutdown state
         self._stopping = False
@@ -301,18 +314,82 @@ class BotToBotAudioBridge:
         """
         if self.running:
             try:
-                clean_audio = audio
-                if self._perturbator is not None:
-                    audio = self._perturbator.apply(audio)
-                self.send_queue.put_nowait(audio)
+                self.send_queue.put_nowait(self._to_wire(audio))
                 if self.record_callback:
-                    self.record_callback("user_clean", clean_audio)
+                    self.record_callback("user_clean", audio)
             except asyncio.QueueFull:
                 logger.warning("Send queue full, dropping audio")
 
+    async def play_back_channel(self, audio: bytes) -> tuple[float, float]:
+        """Play a short caller sound ("mhm") to the assistant in real time, without making it an utterance.
+
+        On the wire it sounds like the caller's speech: the perturbator mixes in the same ambient noise, and
+        the send loop plays it on the schedule of the silence or ambient noise around it. Unlike ``output``,
+        it never goes through ``_on_user_audio_start`` / ``_on_user_audio_end``: no ``user_speech_start`` /
+        ``user_speech_stop`` event reaches the assistant, no ``audio_start`` / ``audio_end`` is logged for the
+        caller (the metrics postprocessor would read it as the caller taking a turn, or interrupting the
+        agent), and the end-of-utterance state is untouched. The assistant only has the audio itself to react
+        to, as it would on a real call. The clean user track, which holds what the caller's turns said, gets
+        silence in its place.
+
+        Args:
+            audio: Raw caller audio bytes (16kHz 16-bit PCM mono)
+
+        Returns:
+            (unix time its first frame was sent, unix time its last frame finished playing)
+        """
+        # Padded before the perturbator, so the tail of the last frame carries ambient noise too.
+        frames = -(-len(audio) // SEND_CHUNK_SIZE_PCM)
+        padded = audio.ljust(frames * SEND_CHUNK_SIZE_PCM, b"\x00")
+        self._back_channel_done = asyncio.get_event_loop().create_future()
+        self._back_channel_started_at = None
+        self._back_channel_audio = self._to_wire(padded)
+        self._back_channel_active = True
+        try:
+            return await self._back_channel_done
+        finally:
+            self._back_channel_active = False
+            self._back_channel_audio = b""
+            self._back_channel_done = None
+
+    async def wait_for_back_channel(self) -> None:
+        """Return once any playing back-channel has finished, so caller speech queues after it.
+
+        Shielded: a cancelled waiter must not cancel the playback it waited on. A failed playback
+        is the back-channel's own problem, not the waiter's.
+        """
+        done = self._back_channel_done
+        if done is not None and not done.done():
+            with suppress(Exception):
+                await asyncio.shield(done)
+
+    def _cut_back_channel(self) -> None:
+        """Drop the rest of a playing back-channel: a real utterance took over the line."""
+        done = self._back_channel_done
+        self._back_channel_audio = b""
+        if done is not None and not done.done():
+            now = time.time()
+            done.set_result((self._back_channel_started_at or now, now))
+
+    async def _send_back_channel_frame(self, frame: bytes) -> bool:
+        """Send the next back-channel frame; resolves ``play_back_channel`` after the last one."""
+        done = self._back_channel_done
+        if not await self._send_pcm_frame(frame):
+            if done is not None and not done.done():
+                done.set_exception(RuntimeError("Back-channel could not be sent: the assistant connection is closed"))
+            self._back_channel_audio = b""
+            return False
+        now = time.time()
+        if self._back_channel_started_at is None:
+            self._back_channel_started_at = now
+        self._back_channel_audio = self._back_channel_audio[len(frame) :]
+        if not self._back_channel_audio and done is not None and not done.done():
+            done.set_result((self._back_channel_started_at, now + SEND_CHUNK_DURATION_MS / 1000.0))
+        return True
+
     def is_caller_playing(self) -> bool:
         """Return whether caller audio is active or waiting to be sent."""
-        return self._user_audio_active or not self.send_queue.empty()
+        return self._user_audio_active or self._back_channel_active or not self.send_queue.empty()
 
     def is_assistant_playing(self) -> bool:
         """Return whether assistant audio is currently active."""
@@ -366,7 +443,7 @@ class BotToBotAudioBridge:
         When both timestamps are set (interruption scenario), we send based on which
         party ended more recently - that determines what we're waiting for.
         """
-        if self._user_audio_active or self._assistant_audio_active:
+        if self._user_audio_active or self._back_channel_active or self._assistant_audio_active:
             return False
         if self._user_audio_ended_time is None:
             return False
@@ -397,7 +474,9 @@ class BotToBotAudioBridge:
         ambient noise streams to the assistant at all times when the user is not
         speaking, including during assistant speech, to simulate an always-open mic.
         """
-        return not self._user_audio_active and self._perturbator is not None and self._perturbator.has_ambient_noise
+        if self._user_audio_active:
+            return False
+        return self._open_mic or self._has_ambient_noise()
 
     async def _send_audio_frame(self, mulaw_data: bytes) -> bool:
         """Send an audio frame to the websocket.
@@ -422,39 +501,58 @@ class BotToBotAudioBridge:
             logger.warning(f"Error sending audio frame: {e}")
             return False
 
-    async def _send_silence_frame(self, chunk_size: int = SEND_CHUNK_SIZE_PCM) -> bool:
-        """Send a silence tone frame to the websocket (for debugging silence periods).
+    # --- Wire layer: caller PCM onto the line. No turn events, no recording. ---
 
-        Args:
-            chunk_size: Size of chunk in bytes (at 16kHz PCM)
+    def _has_ambient_noise(self) -> bool:
+        return self._perturbator is not None and self._perturbator.has_ambient_noise
 
-        Returns:
-            True if silence was sent, False otherwise
-        """
+    def _to_wire(self, pcm: bytes) -> bytes:
+        """Caller speech as the assistant hears it: with the configured noise and degradation mixed in."""
+        return self._perturbator.apply(pcm) if self._perturbator is not None else pcm
+
+    def _filler_pcm(self, chunk_size: int = SEND_CHUNK_SIZE_PCM) -> bytes:
+        """What the line carries while the caller is silent: ambient noise if configured, else silence."""
         if self._perturbator is not None and self._perturbator.has_ambient_noise:
-            silence_pcm = self._perturbator.get_ambient_chunk(chunk_size)
-        else:
-            silence_pcm = b"\x00" * chunk_size
-        silence_mulaw = self._convert_pcm_to_mulaw(silence_pcm)
+            return self._perturbator.get_ambient_chunk(chunk_size)
+        return b"\x00" * chunk_size
 
-        if not silence_mulaw:
-            return False
-        return await self._send_audio_frame(silence_mulaw)
+    async def _send_pcm_frame(self, pcm: bytes) -> bool:
+        """Send one frame of 16kHz caller PCM as μ-law. Returns True if it went out."""
+        return await self._send_audio_frame(self._convert_pcm_to_mulaw(pcm))
 
-    async def _send_white_noise_frame(self, chunk_size: int = SEND_CHUNK_SIZE_PCM) -> bool:
-        """Send one frame of low-level white noise to the assistant websocket.
+    async def _send_silence_frame(self, chunk_size: int = SEND_CHUNK_SIZE_PCM) -> bool:
+        """Send one frame of the caller's silence (ambient noise if configured)."""
+        return await self._send_pcm_frame(self._filler_pcm(chunk_size))
 
-        Uses a cached noise buffer (see ``_white_noise_pcm``) so no allocation or
-        RNG work happens per frame. Only the wire gets noise; callers record
-        plain silence so the saved user_clean track stays unpolluted.
+    # --- Utterance layer: wire frames that open a caller turn. ---
 
-        Returns:
-            True if the frame was sent, False otherwise.
+    async def _send_utterance_frame(self, pcm: bytes) -> bool:
+        """Send one frame of a caller utterance, opening the utterance (speech start events) on its first frame."""
+        if not self._user_audio_active:
+            await self._on_user_audio_start()
+        return await self._send_pcm_frame(pcm)
+
+    # --- Idle layer: what the line carries between utterances. ---
+
+    def _next_idle_frame(self, has_pending_speech: bool) -> _IdleFrame | None:
+        """Pick the frame the line carries now that the caller is not in an utterance, in priority order.
+
+        None of these are utterances: they never go through ``_on_user_audio_start`` / ``_on_user_audio_end``.
+        A back-channel waits for queued speech to go first; its frames already carry the ambient noise
+        (see ``play_back_channel``).
         """
-        noise_mulaw = self._convert_pcm_to_mulaw(_white_noise_pcm(chunk_size))
-        if not noise_mulaw:
-            return False
-        return await self._send_audio_frame(noise_mulaw)
+        if self._user_audio_active:
+            return None
+        if self._back_channel_audio and not has_pending_speech:
+            return _IdleFrame(
+                "back-channel",
+                lambda: self._send_back_channel_frame(self._back_channel_audio[:SEND_CHUNK_SIZE_PCM]),
+                ("user_clean",),
+            )
+        # Ambient noise streams at all times (open mic); plain silence only while waiting for the caller.
+        if self._should_send_ambient_noise() or self._should_send_user_silence():
+            return _IdleFrame("silence", self._send_silence_frame, ("user_clean",))
+        return None
 
     async def _send_catchup_silence(self, source: str, num_chunks: int) -> None:
         """Send catch-up silence frames to cover detection delay.
@@ -476,10 +574,10 @@ class BotToBotAudioBridge:
     async def _on_user_audio_start(self) -> None:
         """Handle user audio starting."""
         self._user_audio_active = True
+        self._cut_back_channel()
         self._user_audio_ended_time = None
-        # A new user turn supersedes any trailing noise still queued from the
-        # previous turn, so cancel the remainder.
-        self._pending_trailing_noise_chunks = 0
+        self.user_audio_starts += 1
+        self.user_audio_started_at = asyncio.get_event_loop().time()
         timestamp_ms = time.time()
 
         if self._assistant_audio_ended_time is not None:
@@ -551,18 +649,6 @@ class BotToBotAudioBridge:
         if USER_CATCHUP_SILENCE_CHUNKS > 0:
             await self._send_catchup_silence("assistant", USER_CATCHUP_SILENCE_CHUNKS)
 
-        # Schedule a fixed block of trailing white noise on the wire after each
-        # user turn. Some assistant models (e.g. Gemini Live) fail to emit an
-        # end-of-speech signal from the natural inter-turn gap alone, so we
-        # stream an explicit ~2s of low-level white noise to give their VAD an
-        # unambiguous end-of-speech boundary with a realistic noise floor.
-        #
-        # Scheduled NON-BLOCKING: we only set a counter here and let the
-        # _send_to_assistant loop drain it one frame per real-time (20ms) tick.
-        # Awaiting the whole block inline would block that loop for ~2s, backing
-        # up the send queue and desynchronizing the next turn's cadence.
-        self._pending_trailing_noise_chunks = USER_TRAILING_SILENCE_CHUNKS
-
     def _on_assistant_audio_start(self) -> None:
         """Handle assistant audio starting."""
         if self._user_audio_ended_time is not None:
@@ -574,12 +660,6 @@ class BotToBotAudioBridge:
             self._assistant_audio_ended_time = None
         self._assistant_audio_active = True
         self.assistant_audio_starts += 1
-        # The trailing white-noise block exists only to nudge the assistant's VAD
-        # into detecting end-of-speech. Once the assistant actually responds it
-        # has done its job, so cancel any remaining frames — otherwise noise would
-        # bleed into the assistant's own turn (and could trip barge-in detection
-        # on models with server-side interruption).
-        self._pending_trailing_noise_chunks = 0
         if self.event_logger:
             self.event_logger.log_audio_start("assistant")
         logger.info("🔊 Assistant audio START")
@@ -601,8 +681,13 @@ class BotToBotAudioBridge:
         # Now mark detection time for the silence-sending state machine.
         self._assistant_audio_ended_time = loop_now
         logger.info("🔊 Assistant audio END (silence detected)")
-        # Send catch-up silence to cover the detection delay for ElevenLabs
-        if ASSISTANT_CATCHUP_SILENCE_CHUNKS > 0 and not self._should_send_ambient_noise():
+        # Send catch-up silence to cover the detection delay for ElevenLabs. Not while the caller is
+        # talking (the agent stopped under a barge-in): it would interleave with the caller's frames.
+        if (
+            ASSISTANT_CATCHUP_SILENCE_CHUNKS > 0
+            and not self._should_send_ambient_noise()
+            and not self.is_caller_playing()
+        ):
             await self._send_catchup_silence("user", ASSISTANT_CATCHUP_SILENCE_CHUNKS)
 
     async def _continuous_input_stream(self) -> None:
@@ -612,25 +697,30 @@ class BotToBotAudioBridge:
         from a real microphone. When there's audio from the assistant, we send that.
         When there's no audio, we send silence.
         """
-        # Calculate chunk size: μ-law 8kHz, 250ms chunks
-        # 8000 samples/sec * 0.25s = 2000 samples (μ-law is 1 byte per sample)
-        samples_per_chunk = int(ASSISTANT_SAMPLE_RATE * self.INPUT_CHUNK_DURATION)
+        # Calculate chunk size: μ-law 8kHz is 1 byte per sample (250ms -> 2000 bytes)
+        duration = self.input_chunk_duration
+        samples_per_chunk = int(ASSISTANT_SAMPLE_RATE * duration)
+        # 18 x 20ms silence frames per 250ms tick, kept at that rate for any tick length
+        silence_frames_per_tick = 18 * duration / self.INPUT_CHUNK_DURATION
+        silence_credit = 0.0
+        log_interval = max(1, round(LOG_INTERVAL_INPUT_STREAM * self.INPUT_CHUNK_DURATION / duration))
 
-        logger.info(
-            f"Starting continuous input stream (chunk: {samples_per_chunk} bytes, interval: {self.INPUT_CHUNK_DURATION}s)"
-        )
+        logger.info(f"Starting continuous input stream (chunk: {samples_per_chunk} bytes, interval: {duration}s)")
 
         # Track silence state for faster polling when no audio is available
         consecutive_empty_chunks = 0
+        next_tick = asyncio.get_event_loop().time()
 
         while self.running:
             start_time = asyncio.get_event_loop().time()
+            # Absolute schedule, so short ticks don't drift; restart it after a stall rather than burst
+            next_tick = next_tick + duration if next_tick + duration > start_time else start_time + duration
 
             # Collect audio from buffer
             audio_chunk = b""
             try:
                 while len(audio_chunk) < samples_per_chunk:
-                    remaining_time = self.INPUT_CHUNK_DURATION - (asyncio.get_event_loop().time() - start_time)
+                    remaining_time = next_tick - asyncio.get_event_loop().time()
                     # Use shorter timeout when we've been getting empty buffers (silence mode)
                     if consecutive_empty_chunks > 0:
                         timeout = FAST_POLL_TIMEOUT_S
@@ -670,17 +760,16 @@ class BotToBotAudioBridge:
             # Send assistant silence while waiting for assistant to respond
             # Send in 20ms chunks (same as user silence) for smoother timing
             if assistant_silence and self._should_send_assistant_silence() and not self._should_send_ambient_noise():
-                # Calculate how many 20ms chunks fit in 250ms (round up to ensure we send enough)
-                # 250ms / 20ms = 12.5, round up to 18 to avoid falling behind real-time
-                chunks_to_send = 18
-                for _ in range(chunks_to_send):
+                # 250ms / 20ms = 12.5 frames, rounded up to 18 per 250ms to avoid falling behind real-time
+                silence_credit += silence_frames_per_tick
+                for _ in range(int(silence_credit)):
                     await self._send_silence_frame(chunk_size=SEND_CHUNK_SIZE_PCM)
-                if consecutive_empty_chunks % LOG_INTERVAL_INPUT_STREAM == 1:
+                silence_credit -= int(silence_credit)
+                if consecutive_empty_chunks % log_interval == 1:
                     logger.debug("Sending silence assistant")
 
             # Maintain steady rate
-            elapsed = asyncio.get_event_loop().time() - start_time
-            sleep_time = max(0, self.INPUT_CHUNK_DURATION - elapsed)
+            sleep_time = next_tick - asyncio.get_event_loop().time()
             if sleep_time > 0:
                 await asyncio.sleep(sleep_time)
 
@@ -749,19 +838,16 @@ class BotToBotAudioBridge:
 
     async def _send_to_assistant(self) -> None:
         """Send audio from queue to assistant in small real-time chunks."""
-        audio_chunks_sent = 0
         pcm_chunk_size = SEND_CHUNK_SIZE_PCM
         send_interval = SEND_CHUNK_DURATION_MS / 1000.0
 
         pending_audio = b""
-        # Use absolute time targets to prevent drift from processing overhead
-        stream_start_time: float | None = None  # Set when first audio chunk arrives
-        silence_start_time: float | None = None  # Set when silence sending begins
-        silence_chunks_sent = 0  # Separate counter for silence
+        # Separate schedules for the caller's utterance and the idle frames between utterances
+        speech = _FramePacer(send_interval)
+        idle = _FramePacer(send_interval)
         # Gap in user audio while the utterance is still active (see the gap branch below)
         starved_since: float | None = None
         gap_chunks_sent = 0
-        gap_flushed_partial = False
         next_send_time = asyncio.get_event_loop().time()
 
         logger.info(
@@ -776,9 +862,10 @@ class BotToBotAudioBridge:
                 # Calculate timeout based on time until next send to maintain accurate 20ms intervals
                 time_until_next_send = max(0, next_send_time - current_time)
                 if (
-                    self._user_audio_ended_time is not None
+                    self._user_audio_active
+                    or self._back_channel_active
+                    or self._user_audio_ended_time is not None
                     or self._assistant_audio_ended_time is not None
-                    or self._user_audio_active
                     or pending_audio
                 ):
                     # Use remaining time until next send, with a small minimum to avoid busy-waiting
@@ -788,14 +875,11 @@ class BotToBotAudioBridge:
                 try:
                     pcm_audio = await asyncio.wait_for(self.send_queue.get(), timeout=timeout)
                     pending_audio += pcm_audio
+                    starved_since = None  # audio is flowing again: a later starve gets its own grace
                     # Initialize/reset stream start time when audio arrives after idle/silence
-                    if stream_start_time is None or not self._user_audio_active:
-                        stream_start_time = asyncio.get_event_loop().time()
-                        next_send_time = stream_start_time
-                        audio_chunks_sent = 0  # Reset chunk counter for new stream
-                        # Reset silence timing when transitioning to audio
-                        silence_start_time = None
-                        silence_chunks_sent = 0
+                    if speech.started_at is None or not self._user_audio_active:
+                        next_send_time = speech.begin(asyncio.get_event_loop().time())
+                        idle.reset()
                 except TimeoutError:
                     pass
 
@@ -808,24 +892,14 @@ class BotToBotAudioBridge:
                     chunk = pending_audio[:pcm_chunk_size]
                     pending_audio = pending_audio[pcm_chunk_size:]
 
-                    if self.websocket:
-                        # Mark start of user audio on first chunk
-                        if not self._user_audio_active:
-                            await self._on_user_audio_start()
-
-                        # Convert to μ-law and send
-                        mulaw_audio = self._convert_pcm_to_mulaw(chunk)
-                        if mulaw_audio and await self._send_audio_frame(mulaw_audio):
-                            audio_chunks_sent += 1
-                            self._last_user_audio_send_time = current_time
-                            # Calculate next send time based on absolute target (prevents drift)
-                            next_send_time = stream_start_time + (audio_chunks_sent * send_interval)
-                            if audio_chunks_sent % LOG_INTERVAL_AUDIO_SEND == 0:
-                                logger.debug(f"→ Sent audio chunk {audio_chunks_sent}")
-                            # Real audio resumed: any gap is over
-                            starved_since = None
-                            gap_chunks_sent = 0
-                            gap_flushed_partial = False
+                    if self.websocket and await self._send_utterance_frame(chunk):
+                        self._last_user_audio_send_time = current_time
+                        starved_since = None
+                        next_send_time = speech.advance()
+                        if speech.sent % LOG_INTERVAL_AUDIO_SEND == 0:
+                            logger.debug(f"→ Sent audio chunk {speech.sent}")
+                        # Real audio resumed: any gap is over
+                        gap_chunks_sent = 0
 
                 elif (
                     self._user_audio_active
@@ -847,95 +921,53 @@ class BotToBotAudioBridge:
                             original_len = len(pending_audio)
                             aligned_len = (original_len // PCM_SAMPLE_WIDTH) * PCM_SAMPLE_WIDTH
                             padding = b"\x00" * (pcm_chunk_size - aligned_len)
-                            mulaw_audio = self._convert_pcm_to_mulaw(pending_audio[:aligned_len] + padding)
-                            sent = bool(mulaw_audio) and await self._send_audio_frame(mulaw_audio)
+                            sent = await self._send_pcm_frame(pending_audio[:aligned_len] + padding)
                             if sent:
                                 logger.info(f"Sent padded chunk ({original_len} bytes padded to {pcm_chunk_size})")
                                 # Stamp at its scheduled slot (when starvation began), not after the grace hold
                                 self._last_user_audio_send_time = starved_since
                                 pending_audio = b""
-                                gap_flushed_partial = True
                         else:
                             padding = b"\x00" * pcm_chunk_size
                             sent = await self._send_silence_frame()
                         if sent:
-                            audio_chunks_sent += 1
                             gap_chunks_sent += 1
-                            next_send_time = stream_start_time + (audio_chunks_sent * send_interval)
+                            next_send_time = speech.advance()
                             # Speech is recorded on enqueue (output()); record the padding the wire got
                             if self.record_callback:
                                 self.record_callback("user_clean", padding)
-                            # End of utterance after the detection delay. A leftover partial chunk marks the
-                            # end by itself; an exact-boundary end needs ElevenLabs' turn-complete cue.
-                            if gap_chunks_sent >= USER_END_DETECTION_DELAY_INTERVALS and (
-                                gap_flushed_partial or self._user_turn_complete
-                            ):
+                            # End of utterance after the detection delay, once the simulator has signalled the
+                            # turn complete. Before that the gap is a stall inside the utterance (e.g. a
+                            # barge-in's opener played out before its reply arrives) and must not end it.
+                            if gap_chunks_sent >= USER_END_DETECTION_DELAY_INTERVALS and self._user_turn_complete:
                                 await self._on_user_audio_end(current_time)
                                 # Reset stream timing for next audio stream
-                                stream_start_time = None
+                                speech.reset()
                                 next_send_time = current_time + send_interval
                                 starved_since = None
                                 gap_chunks_sent = 0
-                                gap_flushed_partial = False
 
-                # Drain the trailing white-noise block scheduled by
-                # _on_user_audio_end, one frame per real-time (20ms) tick. This
-                # occupies the gap after the user finishes and before the
-                # assistant responds (when _should_send_user_silence() is still
-                # False), giving S2S assistant VADs an unambiguous end-of-speech.
-                # Non-blocking: if the user starts a new turn, real audio takes
-                # the branch above and the counter is reset to 0.
-                #
-                # Only the WIRE gets noise; we record plain SILENCE so the saved
-                # user_clean track stays aligned in time but free of noise for
-                # speech-fidelity metrics.
-                if self._pending_trailing_noise_chunks > 0 and not pending_audio and not self._user_audio_active:
-                    if silence_start_time is None:
-                        silence_start_time = current_time
-                        silence_chunks_sent = 0
-                        next_send_time = silence_start_time
-                    if current_time >= next_send_time and await self._send_white_noise_frame():
-                        self._pending_trailing_noise_chunks -= 1
-                        silence_chunks_sent += 1
-                        next_send_time = silence_start_time + (silence_chunks_sent * send_interval)
+                # Between utterances the line keeps playing in real time: a back-channel or
+                # silence / ambient noise, on one schedule so the wire stays continuous
+                # as one gives way to the next (see _next_idle_frame). Recorded tracks get silence in their
+                # place, so they stay aligned with the wire.
+                # TODO: Rate assistant response to back channel using event timestamp in turn taking (it must talk through the event + some more)
+                if (frame := self._next_idle_frame(has_pending_speech=bool(pending_audio))) is not None:
+                    if idle.started_at is None:
+                        next_send_time = idle.begin(current_time)
+                    if current_time >= next_send_time and await frame.send():
+                        next_send_time = idle.advance()
                         if self.record_callback:
-                            aligned_silence = b"\x00" * pcm_chunk_size
-                            self.record_callback("assistant", aligned_silence)
-                            self.record_callback("user_clean", aligned_silence)
-
-                # Send user silence/ambient noise while user is not speaking.
-                # Ambient noise streams continuously (including during assistant speech).
-                # Regular silence only sends when waiting for user to respond after assistant spoke.
-                elif self._should_send_ambient_noise() or self._should_send_user_silence():
-                    # Initialize silence timing baseline when starting a NEW silence period
-                    if silence_start_time is None:
-                        silence_start_time = current_time
-                        silence_chunks_sent = 0
-                        next_send_time = silence_start_time
-
-                    # Ambient noise: send regardless of assistant state (always-open mic)
-                    # Regular silence: only send after assistant has spoken at least once
-                    can_send = self._should_send_ambient_noise() or self._assistant_audio_ended_time is not None
-                    if current_time >= next_send_time and can_send:
-                        silence_pcm = b"\x00" * pcm_chunk_size
-                        if await self._send_silence_frame():
-                            silence_chunks_sent += 1
-                            # Use absolute timing for silence (prevents drift)
-                            next_send_time = silence_start_time + (silence_chunks_sent * send_interval)
-                            # Record only after successful send to prevent double-recording on retry
-                            if self.record_callback:
-                                self.record_callback("user_clean", silence_pcm)
-                            if silence_chunks_sent % LOG_INTERVAL_SILENCE == 0:
-                                actual_elapsed = current_time - silence_start_time
-                                expected_elapsed = silence_chunks_sent * send_interval
-                                logger.debug(
-                                    f"Sending silence user: chunks={silence_chunks_sent}, actual={actual_elapsed:.3f}s, expected={expected_elapsed:.3f}s, ratio={actual_elapsed / expected_elapsed:.2f}x"
-                                )
+                            for track in frame.recorded_as:
+                                self.record_callback(track, b"\x00" * pcm_chunk_size)
+                        if idle.started_at is not None and idle.sent % LOG_INTERVAL_SILENCE == 0:
+                            actual_elapsed = current_time - idle.started_at
+                            expected_elapsed = idle.sent * send_interval
+                            logger.debug(
+                                f"Sending {frame.kind}: chunks={idle.sent}, actual={actual_elapsed:.3f}s, expected={expected_elapsed:.3f}s, ratio={actual_elapsed / expected_elapsed:.2f}x"
+                            )
                 else:
-                    # Reset silence timing when user is speaking
-                    if silence_start_time is not None:
-                        silence_start_time = None
-                        silence_chunks_sent = 0
+                    idle.reset()
 
                 # Prevent busy-waiting - sleep until next scheduled send time
                 if (
@@ -944,6 +976,7 @@ class BotToBotAudioBridge:
                     and self._user_audio_ended_time is None
                     and self._assistant_audio_ended_time is None
                     and not self._should_send_ambient_noise()
+                    and not self._back_channel_active
                 ):
                     await asyncio.sleep(NORMAL_POLL_TIMEOUT_S)
                 else:
@@ -958,8 +991,7 @@ class BotToBotAudioBridge:
         # Send remaining audio on shutdown
         if pending_audio and self.websocket:
             try:
-                mulaw_audio = self._convert_pcm_to_mulaw(pending_audio)
-                if mulaw_audio and await self._send_audio_frame(mulaw_audio):
+                if await self._send_pcm_frame(pending_audio):
                     logger.info(f"Sent final {len(pending_audio)} bytes on shutdown")
             except Exception as e:
                 logger.warning(f"Error sending final audio: {e}")

@@ -17,6 +17,7 @@ _BASE_ENV = {
     # The default (cascade) user simulator requires these keys.
     "ELEVENLABS_API_KEY": "test_key",
     "CARTESIA_API_KEY": "test_key",
+    "OPENAI_API_KEY": "test_key",
 }
 
 
