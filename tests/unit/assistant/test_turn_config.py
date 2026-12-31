@@ -1,8 +1,13 @@
 """Unit tests for turn_config factory functions."""
 
-from unittest.mock import MagicMock, patch
+from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
+from pipecat.frames.frames import (
+    ProposedUserStoppedSpeakingFrame,
+    TranscriptionFrame,
+    UserStoppedSpeakingFrame,
+)
 from pipecat.turns.user_start import (
     ExternalUserTurnStartStrategy,
     TranscriptionUserTurnStartStrategy,
@@ -15,6 +20,7 @@ from pipecat.turns.user_stop import (
 )
 
 from eva.assistant.pipeline.turn_config import (
+    EmptyProposalStopStrategy,
     create_turn_start_strategy,
     create_turn_stop_strategy,
     create_vad_analyzer,
@@ -294,3 +300,94 @@ class TestCreateTurnStopStrategyKrispViva:
         assert call_kwargs["sample_rate"] == 16000
         # None of these should leak into the strategy as tuning params.
         fake_module.KrispTurnParams.assert_not_called()
+
+
+# ---------------------------------------------------------------------------
+# EmptyProposalStopStrategy (ink-2 turn committed with no words)
+# ---------------------------------------------------------------------------
+
+
+class TestEmptyProposalStopStrategy:
+    """A turn the STT commits with no text must close at once, not after the 5s watchdog."""
+
+    @staticmethod
+    async def _open_turn(strategy):
+        strategy.report_user_turn_stopped = AsyncMock()
+        await strategy.handle_user_turn_started()
+        return strategy
+
+    async def test_empty_commit_closes_the_turn(self):
+        strategy = await self._open_turn(EmptyProposalStopStrategy())
+
+        await strategy.process_frame(ProposedUserStoppedSpeakingFrame())
+
+        strategy.report_user_turn_stopped.assert_awaited_once()
+
+    async def test_stock_strategy_waits_for_text(self):
+        """Documents the behaviour being replaced: the stock strategy never closes an empty turn."""
+        strategy = await self._open_turn(ExternalUserTurnStopStrategy())
+
+        await strategy.process_frame(ProposedUserStoppedSpeakingFrame())
+
+        strategy.report_user_turn_stopped.assert_not_awaited()
+
+    async def test_turn_with_text_closes_once(self):
+        strategy = await self._open_turn(EmptyProposalStopStrategy())
+
+        await strategy.process_frame(TranscriptionFrame(text="hello there", user_id="u", timestamp="t", finalized=True))
+        await strategy.process_frame(ProposedUserStoppedSpeakingFrame())
+
+        strategy.report_user_turn_stopped.assert_awaited_once()
+
+    async def test_no_open_turn_is_ignored(self):
+        strategy = EmptyProposalStopStrategy()
+        strategy.report_user_turn_stopped = AsyncMock()
+
+        await strategy.process_frame(ProposedUserStoppedSpeakingFrame())
+
+        strategy.report_user_turn_stopped.assert_not_awaited()
+
+    async def test_stop_announced_elsewhere_is_not_forced(self):
+        strategy = await self._open_turn(EmptyProposalStopStrategy())
+
+        await strategy.process_frame(UserStoppedSpeakingFrame())
+
+        strategy.report_user_turn_stopped.assert_not_awaited()
+
+
+class TestWaitForTranscriptFlag:
+    """Audio-LLM runs have no transcript, so the turn analyzer must be told not to wait for one."""
+
+    @staticmethod
+    def _make(**kwargs):
+        with patch("eva.assistant.pipeline.turn_config.LocalSmartTurnAnalyzerV3", return_value=MagicMock()):
+            return create_turn_stop_strategy("turn_analyzer", {}, **kwargs)
+
+    def test_waits_for_transcript_by_default(self):
+        assert self._make().wait_for_transcript is True
+
+    def test_flag_false_disables_the_wait(self):
+        assert self._make(wait_for_transcript=False).wait_for_transcript is False
+
+    def test_strategy_params_override_the_flag(self):
+        with patch("eva.assistant.pipeline.turn_config.LocalSmartTurnAnalyzerV3", return_value=MagicMock()):
+            result = create_turn_stop_strategy(
+                "turn_analyzer", {"wait_for_transcript": True}, wait_for_transcript=False
+            )
+        assert result.wait_for_transcript is True
+
+    def test_flag_is_ignored_for_other_strategies(self):
+        result = create_turn_stop_strategy("speech_timeout", {}, wait_for_transcript=False)
+        assert isinstance(result, SpeechTimeoutUserTurnStopStrategy)
+
+
+class TestCloseEmptyTurnsFlag:
+    def test_flag_selects_the_subclass_for_external(self):
+        assert type(create_turn_stop_strategy("external", {}, close_empty_turns=True)) is EmptyProposalStopStrategy
+
+    def test_default_keeps_the_stock_strategy(self):
+        assert type(create_turn_stop_strategy("external", {})) is ExternalUserTurnStopStrategy
+
+    def test_flag_is_ignored_for_other_strategies(self):
+        result = create_turn_stop_strategy("speech_timeout", {}, close_empty_turns=True)
+        assert isinstance(result, SpeechTimeoutUserTurnStopStrategy)

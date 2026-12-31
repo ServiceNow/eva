@@ -392,7 +392,8 @@ def search_rebooking_options(params: dict, db: dict, call_index: int) -> dict:
             "destination": flight.get("destination"),
             "num_stops": flight.get("num_stops", 0),
             "total_duration_minutes": flight.get("total_duration_minutes"),
-            "segments": segments,
+            # Copy, so later writes to the db (e.g. a rebooking taking a seat) don't change this logged response
+            "segments": copy.deepcopy(segments),
             "departure_time": segments[0]["scheduled_departure"] if segments else None,
             "arrival_time": segments[-1]["scheduled_arrival"] if segments else None,
             "available_seats": {fc: available_seats.get(fc, 0) for fc in all_fare_classes},

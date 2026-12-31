@@ -6,6 +6,13 @@ characterizes what happened on that turn:
                                          (bounded by AGENT_INTERRUPT_MAX_SCORE = 0.5 — the
                                          overlap and count sub-scores are each capped at
                                          0.5, so even a clean-looking interrupt lands at ≤ 0.5)
+                                         unless every overlapping agent utterance is short
+                                         (≤ 1.5 s) and the agent responds after the user ends:
+                                         then the response latency score alone, reason
+                                         "backchannel" (user keeps talking ≥ 200 ms after each
+                                         one), or min(0.75, response latency score), reason
+                                         "late_backchannel" (one is still playing as the user
+                                         stops). Count score counts only real interruptions.
   - turn ∈ user_interrupted_turns      → agent-yield-based score
   - turn ∈ both sets                   → min of the two above
   - otherwise                          → latency-based score
@@ -21,6 +28,8 @@ Main turn_taking.score = mean(per-turn scores).
 Flat headline sub-metrics (one number each — show up as columns in analysis views):
   Latency:              mean_latency_ms, p50_latency_ms, p90_latency_ms,
                         on_time_rate, early_rate, late_rate
+  Agent backchannels:   agent_backchannel.rate, agent_late_backchannel.rate (always; these
+                        turns are kept out of the agent_interruption.* sub-metrics below)
   Agent interruptions:  agent_interruption.rate (always),
                         agent_interruption.num_interruptions (None when rate = 0),
                         agent_interruption.mean_overlap_ms,
@@ -52,6 +61,13 @@ import statistics
 from pathlib import Path
 from typing import Any
 
+from eva.metrics.backchannels import (
+    BACKCHANNEL_MAX_MS,
+    BACKCHANNEL_MERGE_GAP_MS,
+    BACKCHANNEL_USER_CONTINUES_MS,
+    classify_overlapping_utterances,
+    response_after_user_ms,
+)
 from eva.metrics.base import CodeMetric, MetricContext
 from eva.metrics.processor import is_agent_timeout_on_user_turn
 from eva.metrics.registry import register_metric
@@ -67,7 +83,7 @@ class TurnTakingMetric(CodeMetric):
     description = "Turn-taking evaluation based on per-turn latency and interruption behavior"
     category = "experience"
     pass_at_k_threshold = 0.8
-    version = "v0.2"
+    version = "v0.4"
 
     # --- Latency curve (piecewise linear). 0 outside [LATENCY_HARD_EARLY_MS, LATENCY_HARD_LATE_MS]. ---
     # Ramp up 0 → 1 from LATENCY_HARD_EARLY_MS to LATENCY_SWEET_SPOT_LOW_MS.
@@ -96,6 +112,17 @@ class TurnTakingMetric(CodeMetric):
     # Distinct agent-interrupt segments in a single user turn. Score ramps
     # AGENT_INTERRUPT_MAX_SCORE → 0 over [1, INTERRUPT_COUNT_HARD]. Only defined for n ≥ 1.
     INTERRUPT_COUNT_HARD: int = 3  # ≥3 distinct barge-ins → count sub-score = 0
+
+    # --- Backchannels. An agent utterance that overlaps the user is a backchannel when it is short
+    # and the user keeps talking after it (the agent did not take the turn). An agent-interrupt turn
+    # whose overlaps are all backchannels is scored on the agent's response latency alone. ---
+    # Thresholds live in eva.metrics.backchannels, shared with the postprocessor.
+    BACKCHANNEL_MAX_MS: float = BACKCHANNEL_MAX_MS
+    BACKCHANNEL_MERGE_GAP_MS: float = BACKCHANNEL_MERGE_GAP_MS
+    BACKCHANNEL_USER_CONTINUES_MS: float = BACKCHANNEL_USER_CONTINUES_MS
+    # A backchannel still playing when the user stops ("late") costs less than a barge-in, whose
+    # best case is AGENT_INTERRUPT_MAX_SCORE: the turn scores min(this, response latency score).
+    LATE_BACKCHANNEL_MAX_SCORE: float = 0.75
 
     # --- User interruption (agent yield latency in ms). Score ramps down 1 → 0 over [0, YIELD_HARD_MS]. ---
     YIELD_HARD_MS: float = 2000
@@ -179,24 +206,38 @@ class TurnTakingMetric(CodeMetric):
                 total_overlap_s += max(0.0, min(u_end, a_end) - max(u_start, a_start))
         return total_overlap_s * 1000
 
-    @staticmethod
-    def _count_agent_interrupt_segments(context: MetricContext, turn_id: int) -> int:
-        """Return how many distinct agent audio segments overlap the user's speech in this turn.
+    @classmethod
+    def _classify_overlapping_utterances(cls, context: MetricContext, turn_id: int) -> list[tuple[str, int]]:
+        """Classify each agent utterance that overlaps the user's speech in this turn.
 
-        Used to decide whether the agent let the user finish after interrupting once, vs.
-        barged in multiple separate times during the same user turn.
+        Returns one ``(kind, n_segments)`` per overlapping utterance; see
+        ``eva.metrics.backchannels.classify_overlapping_utterances`` (shared with the postprocessor,
+        which uses it to hide backchannels from the LLM judges).
         """
-        u_segs = context.audio_timestamps_user_turns.get(turn_id)
-        a_segs = context.audio_timestamps_assistant_turns.get(turn_id)
-        if not u_segs or not a_segs:
-            return 0
-        count = 0
-        for a_start, a_end in a_segs:
-            for u_start, u_end in u_segs:
-                if min(u_end, a_end) - max(u_start, a_start) > 0.001:
-                    count += 1
-                    break
-        return count
+        return [
+            (u.kind, u.n_overlap_segments)
+            for u in classify_overlapping_utterances(
+                context.audio_timestamps_user_turns.get(turn_id),
+                context.audio_timestamps_assistant_turns.get(turn_id),
+                max_ms=cls.BACKCHANNEL_MAX_MS,
+                merge_gap_ms=cls.BACKCHANNEL_MERGE_GAP_MS,
+                user_continues_ms=cls.BACKCHANNEL_USER_CONTINUES_MS,
+            )
+        ]
+
+    @classmethod
+    def _compute_response_after_backchannels_ms(cls, context: MetricContext, turn_id: int) -> float | None:
+        """Latency (ms) from the end of the user's speech to the first agent utterance starting after it.
+
+        For turns whose overlapping agent speech is all backchannels. Unlike
+        ``_compute_post_interrupt_latency_ms`` it skips a late backchannel still playing when the
+        user stops, so the agent's actual reply is timed. None when the agent does not speak again.
+        """
+        return response_after_user_ms(
+            context.audio_timestamps_user_turns.get(turn_id),
+            context.audio_timestamps_assistant_turns.get(turn_id),
+            cls.BACKCHANNEL_MERGE_GAP_MS,
+        )
 
     @staticmethod
     def _compute_post_interrupt_latency_ms(context: MetricContext, turn_id: int) -> float | None:
@@ -327,21 +368,46 @@ class TurnTakingMetric(CodeMetric):
                 agent_score = cls._overlap_score(overlap_ms)
                 evidence["overlap_ms"] = round(overlap_ms, 3)
                 evidence["overlap_score"] = round(agent_score, 4)
-                n_segs = cls._count_agent_interrupt_segments(context, turn_id)
+                utterances = cls._classify_overlapping_utterances(context, turn_id)
+                kinds = {kind for kind, _ in utterances}
+                # Short overlaps only count as backchannels when the agent replies after the user
+                # ends. Without a reply, the short utterance was the agent's turn: an interruption.
+                response_ms = (
+                    cls._compute_response_after_backchannels_ms(context, turn_id)
+                    if kinds and "interruption" not in kinds
+                    else None
+                )
+                if "interruption" in kinds:
+                    n_segs = sum(n for kind, n in utterances if kind == "interruption")
+                else:
+                    n_segs = sum(n for _, n in utterances) if response_ms is None else 0
                 evidence["n_interrupt_segments"] = n_segs
                 if n_segs >= 1:
                     count_score = cls._count_score(n_segs)
                     evidence["interrupt_count_score"] = round(count_score, 4)
                     agent_score = min(agent_score, count_score)
-                # Fold in the latency from user-end to the agent's *settled* response (if any),
-                # so "interrupted briefly then silent for 10s" is also penalized. Turn score
-                # becomes the min of overlap_score, count_score, and the settled-latency score.
-                post_ms = cls._compute_post_interrupt_latency_ms(context, turn_id)
-                if post_ms is not None:
-                    post_score = cls._latency_score(post_ms, has_tool_call=has_tool_call)
-                    evidence["post_interrupt_latency_ms"] = round(post_ms, 3)
+                if response_ms is not None:
+                    # Only backchannels while the user spoke, then a reply: score the reply like a
+                    # normal turn. A backchannel still playing as the user stops is capped below 1.
+                    post_score = cls._latency_score(response_ms, has_tool_call=has_tool_call)
+                    evidence["post_interrupt_latency_ms"] = round(response_ms, 3)
                     evidence["post_interrupt_latency_score"] = round(post_score, 4)
-                    agent_score = min(agent_score, post_score)
+                    if "late_backchannel" in kinds:
+                        evidence["late_backchannel"] = True
+                        agent_score = min(cls.LATE_BACKCHANNEL_MAX_SCORE, post_score)
+                    else:
+                        evidence["backchannel"] = True
+                        agent_score = post_score
+                else:
+                    # Fold in the latency from user-end to the agent's *settled* response (if any),
+                    # so "interrupted briefly then silent for 10s" is also penalized. Turn score
+                    # becomes the min of overlap_score, count_score, and the settled-latency score.
+                    post_ms = cls._compute_post_interrupt_latency_ms(context, turn_id)
+                    if post_ms is not None:
+                        post_score = cls._latency_score(post_ms, has_tool_call=has_tool_call)
+                        evidence["post_interrupt_latency_ms"] = round(post_ms, 3)
+                        evidence["post_interrupt_latency_score"] = round(post_score, 4)
+                        agent_score = min(agent_score, post_score)
 
         if is_user_int:
             yield_ms = cls._compute_yield_ms(context, turn_id)
@@ -353,6 +419,10 @@ class TurnTakingMetric(CodeMetric):
         if agent_score is not None and user_score is not None:
             return min(agent_score, user_score), "dual_interrupt", evidence
         if agent_score is not None:
+            if evidence.get("backchannel"):
+                return agent_score, "backchannel", evidence
+            if evidence.get("late_backchannel"):
+                return agent_score, "late_backchannel", evidence
             return agent_score, "agent_interrupt", evidence
         if user_score is not None:
             return user_score, "user_interrupt", evidence
@@ -423,7 +493,23 @@ class TurnTakingMetric(CodeMetric):
             sub["late_rate"] = _wrap("late_rate", round(late / n, 4), True)
 
         # --- Agent interruptions (prefixed so readers see the grouping in tables/docs). ---
-        agent_turns = [t for t in turn_keys if t in context.assistant_interrupted_turns]
+        # Backchannel turns are scored on response latency, so they are reported on their own and
+        # kept out of the interruption sub-metrics.
+        backchannel_turns = [t for t in turn_keys if (per_turn_evidence.get(t) or {}).get("backchannel")]
+        sub["agent_backchannel.rate"] = _wrap(
+            "agent_backchannel.rate", round(len(backchannel_turns) / total_turns, 4), True
+        )
+        late_backchannel_turns = [t for t in turn_keys if (per_turn_evidence.get(t) or {}).get("late_backchannel")]
+        sub["agent_late_backchannel.rate"] = _wrap(
+            "agent_late_backchannel.rate", round(len(late_backchannel_turns) / total_turns, 4), True
+        )
+        agent_turns = [
+            t
+            for t in turn_keys
+            if t in context.assistant_interrupted_turns
+            and t not in backchannel_turns
+            and t not in late_backchannel_turns
+        ]
         sub["agent_interruption.rate"] = _wrap(
             "agent_interruption.rate", round(len(agent_turns) / total_turns, 4), True
         )

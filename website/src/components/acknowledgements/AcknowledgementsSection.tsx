@@ -30,9 +30,9 @@ export function AcknowledgementsSection() {
           transition={{ duration: 0.5, delay: 0.1 }}
         >
           <div className="rounded-xl border border-emerald-500/30 bg-emerald-500/5 p-6">
-            <h3 className="text-base font-semibold text-emerald-400 mb-2">Machine Learning Data Linguists</h3>
+            <h3 className="text-base font-semibold text-emerald-400 mb-2">Machine Learning Data Linguists &amp; Labelers</h3>
             <p className="text-sm text-text-secondary mb-3">We thank our linguist collaborators for their work on carefully reviewing the HR and ITSM data scenarios, providing feedback on domain design, and annotating conversation samples with ratings for us to measure human-judge alignment.</p>
-            <p className="text-sm font-semibold text-text-primary">Tiffany Do, Ryan Dux, Maria Kossenko, Keerthana Gopinathan, Anne Heaton-Dunlap, Nidhi Kumari, Ranjani Iyer</p>
+            <p className="text-sm font-semibold text-text-primary">Tiffany Do, Ryan Dux, Maria Kossenko, Keerthana Gopinathan, Anne Heaton-Dunlap, Nidhi Kumari, Ranjani Iyer, Rachel Hansen, Anke Koelzer, Dante Camargo, Luis Mendez, Roberto Bacci, Elena Spivak, Guirvens Theristal Colas, Magalie Desjardins, Minkyung Kim, Sunita Arora, Francesca Obino</p>
           </div>
         </motion.div>
 
@@ -108,14 +108,34 @@ export function AcknowledgementsSection() {
         >
           <h3 className="text-base font-semibold text-text-primary mb-3">Citation</h3>
           <pre className="text-xs text-text-muted bg-bg-primary rounded-lg p-4 overflow-x-auto font-mono">
-{`@misc{bogavelli2026evabenchnewendtoendframework,
-      title={EVA-Bench: A New End-to-end Framework for Evaluating Voice Agents},
-      author={Tara Bogavelli and Gabrielle Gauthier Melançon and Katrina Stankiewicz and Oluwanifemi Bamgbose and Fanny Riols and Hoang H. Nguyen and Raghav Mehndiratta and Lindsay Devon Brin and Joseph Marinier and Hari Subramani and Anil Madamala and Sridhar Krishna Nemala and Srinivas Sunkara},
-      year={2026},
-      eprint={2605.13841},
-      archivePrefix={arXiv},
-      primaryClass={cs.SD},
-      url={https://arxiv.org/abs/2605.13841},
+{`@inproceedings{bogavelli-etal-2026-eva,
+    title = "{EVA}-Bench: A New End-to-end Framework for Evaluating Voice Agents",
+    author = "Bogavelli, Tara  and
+      Melancon, Gabrielle Gauthier  and
+      Stankiewicz, Katrina  and
+      Bamgbose, Oluwanifemi  and
+      Riols, Fanny  and
+      Nguyen, Hoang H  and
+      Mehndiratta, Raghav  and
+      Brin, Lindsay Devon  and
+      Subramani, Hari  and
+      Marinier, Joseph  and
+      Nemala, Sridhar Krishna  and
+      Madamala, Anil  and
+      Sunkara, Srinivas",
+    editor = "Lee, Hung-Yi  and
+      Dev, Sunipa  and
+      Li, Jessy  and
+      Elliott, Desmond",
+    booktitle = "Findings of the {A}ssociation for {C}omputational {L}inguistics: {EMNLP} 2026",
+    month = oct,
+    year = "2026",
+    address = "Budapest, Hungary",
+    publisher = "Association for Computational Linguistics",
+    url = "https://aclanthology.org/2026.findings-emnlp.2182/",
+    doi = "10.18653/2026.findings-emnlp.2182",
+    pages = "46671--46748",
+    ISBN = "979-8-89176-462-0"
 }`}
           </pre>
         </motion.div>
