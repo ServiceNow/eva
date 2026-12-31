@@ -275,7 +275,7 @@ class ModelConfig(BaseModel):
                         "s2s": get_model_alias_from_params(self.s2s_params) or self.s2s,
                         **_fetch_elevenlabs_agent_models(self.s2s_params),
                     }
-                if self.s2s in ("cartesia", "krisp"):
+                if self.s2s in ("cartesia", "krisp", "rime"):
                     # The model is the agent's LLM; name the framework too
                     return {"s2s": f"{self.s2s}-{get_model_alias_from_params(self.s2s_params)}"}
                 return {"s2s": get_model_alias_from_params(self.s2s_params)}
@@ -625,6 +625,7 @@ class RunConfig(BaseSettings):
         "krisp",
         "openai_live",
         "muse_realtime_voice",
+        "rime_realtime",
     ] = Field(
         "pipecat",
         description=(
@@ -640,6 +641,7 @@ class RunConfig(BaseSettings):
             "'krisp': Krisp Managed Voice Agent over its media stream."
             "'openai_live': OpenAI GPT-Live API (gpt-live-1) with Responses delegation."
             "'muse_realtime_voice': Muse Realtime Voice (Meta voice API) with a server-side Responses backend."
+            "'rime_realtime': Rime Prism speech-to-speech via the Rime SDK."
         ),
     )
 

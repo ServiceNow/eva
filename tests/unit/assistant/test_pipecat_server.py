@@ -4,7 +4,7 @@ import asyncio
 import json
 import wave
 from pathlib import Path
-from unittest.mock import AsyncMock, MagicMock
+from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
@@ -39,7 +39,6 @@ def _make_server(tmp_path: Path):
     srv.conversation_id = "test-conv"
     srv.port = 9999
     srv.non_instrumented_realtime_llm = False
-    srv._user_turn_started_wall_ms = None
     return srv
 
 
@@ -216,3 +215,121 @@ class TestStop:
         assert srv._server_task is None
         # Verify outputs were saved (audit_log.json should exist)
         assert (tmp_path / "audit_log.json").exists()
+
+
+class _HandlerRecorder:
+    """Stands in for a pipecat processor; records handlers registered via @event_handler."""
+
+    def __init__(self):
+        self.handlers = {}
+
+    def event_handler(self, name):
+        def register(fn):
+            self.handlers[name] = fn
+            return fn
+
+        return register
+
+
+class TestNonInstrumentedRealtimeUserTurns:
+    """Non-instrumented realtime services log user text when it reaches the context, not at turn stop."""
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("non_instrumented, reset_called", [(True, False), (False, True)])
+    async def test_disconnect_keeps_pending_user_text_for_realtime(self, tmp_path, non_instrumented, reset_called):
+        """Resetting the user aggregator on disconnect would drop a final user turn the bot never answered."""
+        srv = _make_server(tmp_path)
+        srv.pipeline_config.pipeline_type = PipelineType.S2S
+        srv.non_instrumented_realtime_llm = non_instrumented
+        transport, user_aggregator, assistant_aggregator = _HandlerRecorder(), _HandlerRecorder(), _HandlerRecorder()
+        user_aggregator.reset = AsyncMock()
+        assistant_aggregator.reset = AsyncMock()
+        srv._setup_event_handlers(
+            transport=transport,
+            audiobuffer=MagicMock(stop_recording=AsyncMock(), event_handler=_HandlerRecorder().event_handler),
+            task=MagicMock(turn_tracking_observer=None, queue_frames=AsyncMock()),
+            user_aggregator=user_aggregator,
+            assistant_aggregator=assistant_aggregator,
+            agent_processor=MagicMock(),
+        )
+
+        await transport.handlers["on_client_disconnected"](None, None)
+
+        assert user_aggregator.reset.await_count == (1 if reset_called else 0)
+
+    def _handlers(self, tmp_path, non_instrumented: bool):
+        from pipecat.processors.aggregators.llm_response_universal import (
+            UserTurnMessageAddedMessage,
+            UserTurnStoppedMessage,
+        )
+
+        srv = _make_server(tmp_path)
+        srv.pipeline_config.pipeline_type = PipelineType.S2S
+        srv.non_instrumented_realtime_llm = non_instrumented
+        user_aggregator = _HandlerRecorder()
+        srv._setup_event_handlers(
+            transport=_HandlerRecorder(),
+            audiobuffer=_HandlerRecorder(),
+            task=MagicMock(turn_tracking_observer=None),
+            user_aggregator=user_aggregator,
+            assistant_aggregator=_HandlerRecorder(),
+            agent_processor=MagicMock(),
+        )
+        added = UserTurnMessageAddedMessage(content="My code is ABC", timestamp="2026-12-22T10:00:00+00:00")
+        stopped = UserTurnStoppedMessage(content="My code is ABC", timestamp="2026-12-22T10:00:00+00:00")
+        return srv, user_aggregator.handlers, added, stopped
+
+    @pytest.mark.asyncio
+    async def test_user_text_logged_once_from_message_added(self, tmp_path):
+        srv, handlers, added, stopped = self._handlers(tmp_path, non_instrumented=True)
+
+        await handlers["on_user_turn_stopped"](None, None, stopped)
+        await handlers["on_user_turn_message_added"](None, added)
+
+        user_entries = [e for e in srv.audit_log.transcript if e["message_type"] == "user"]
+        assert [e["value"] for e in user_entries] == ["My code is ABC"]
+        lines = (tmp_path / "transcript.jsonl").read_text().splitlines()
+        assert [json.loads(line)["content"] for line in lines] == ["My code is ABC"]
+
+    @pytest.mark.asyncio
+    async def test_message_added_ignored_for_instrumented_s2s(self, tmp_path):
+        srv, handlers, added, _ = self._handlers(tmp_path, non_instrumented=False)
+
+        await handlers["on_user_turn_message_added"](None, added)
+
+        assert not [e for e in srv.audit_log.transcript if e["message_type"] == "user"]
+
+    @pytest.mark.asyncio
+    async def test_barge_in_keeps_the_start_of_each_user_turn(self, tmp_path):
+        """A caller who barges in again before the flush must not have the earlier text stamped late."""
+        from pipecat.processors.aggregators.llm_response_universal import UserTurnMessageAddedMessage
+
+        srv = _make_server(tmp_path)
+        srv.pipeline_config.pipeline_type = PipelineType.S2S
+        srv.non_instrumented_realtime_llm = True
+        user_aggregator, assistant_aggregator = _HandlerRecorder(), _HandlerRecorder()
+        srv._setup_event_handlers(
+            transport=_HandlerRecorder(),
+            audiobuffer=_HandlerRecorder(),
+            task=MagicMock(turn_tracking_observer=None),
+            user_aggregator=user_aggregator,
+            assistant_aggregator=assistant_aggregator,
+            agent_processor=MagicMock(),
+        )
+        user, bot = user_aggregator.handlers, assistant_aggregator.handlers
+        late = "2026-12-22T10:00:52.700+00:00"  # pipecat's stamp: the latest user-turn start
+
+        async def at(ms, handler, *args):
+            with patch("eva.assistant.pipecat_server.current_timestamp_ms", return_value=str(ms)):
+                await handler(*args)
+
+        await at(1_000, bot["on_assistant_turn_started"], None)  # greeting
+        await at(46_900, user["on_user_turn_started"], None, None)  # caller starts
+        await at(52_300, bot["on_assistant_turn_started"], None)  # Prism replies mid-sentence
+        await at(52_700, user["on_user_turn_started"], None, None)  # caller keeps talking
+        await at(53_000, user["on_user_turn_message_added"], None, UserTurnMessageAddedMessage("first", late))
+        await at(59_000, bot["on_assistant_turn_started"], None)
+        await at(59_300, user["on_user_turn_message_added"], None, UserTurnMessageAddedMessage("second", late))
+
+        user_entries = [e for e in srv.audit_log.transcript if e["message_type"] == "user"]
+        assert [(e["value"], e["timestamp"]) for e in user_entries] == [("first", "46900"), ("second", "52700")]

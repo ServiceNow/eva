@@ -382,6 +382,43 @@ class TestCreateRealtimeLlmService:
         with pytest.raises(ValueError, match="Unknown realtime model.*Available:"):
             create_realtime_llm_service("unknown-model", agent=agent)
 
+    @staticmethod
+    def _agent_with_tool():
+        agent = MagicMock()
+        agent.description = "Test"
+        agent.instructions = "Test"
+        agent.build_tools_for_realtime.return_value = [
+            {
+                "type": "function",
+                "function": {
+                    "name": "lookup",
+                    "description": "Look up a booking",
+                    "properties": {"code": {"type": "string"}},
+                    "required": ["code"],
+                },
+            }
+        ]
+        return agent
+
+    def test_rime_passes_eva_tools_to_prism(self):
+        from eva.assistant.pipeline.services import EvaRimeRealtimeLLMService, create_realtime_llm_service
+
+        svc = create_realtime_llm_service("rime", {"api_key": "k", "model": "prism"}, agent=self._agent_with_tool())
+
+        assert isinstance(svc, EvaRimeRealtimeLLMService)
+        assert [t.name for t in svc._settings.tools.standard_tools] == ["lookup"]
+
+    @pytest.mark.asyncio
+    async def test_rime_cleanup_closes_owned_client(self):
+        from eva.assistant.pipeline.services import create_realtime_llm_service
+
+        svc = create_realtime_llm_service("rime", {"api_key": "k", "model": "prism"}, agent=self._agent_with_tool())
+        svc._eva_rime_client.close = AsyncMock()
+
+        await svc.cleanup()
+
+        svc._eva_rime_client.close.assert_awaited_once()
+
 
 class TestASCIITextFilter:
     @pytest.mark.asyncio
