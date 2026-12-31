@@ -32,7 +32,7 @@ from types import SimpleNamespace
 from typing import Any
 
 from fastapi import WebSocket
-from rimelabs_sdk import Rime, RimeInputError
+from rimelabs_sdk import Rime, RimeInputError, RimeTimeoutError
 from rimelabs_sdk import realtime as rime
 
 from eva.assistant.openai_realtime_server import (
@@ -145,6 +145,10 @@ class RimeRealtimeAssistantServer(OpenAIRealtimeAssistantServer):
         self._pending_truncations: dict[str, tuple[str, str | None, str]] = {}
         # Messages already logged (or waiting) as interrupted; their late text must not be logged again.
         self._interrupted_items: set[str] = set()
+        # The caller spoke over this message; whether Prism stopped for it is known only when the response ends.
+        self._barge_in_output: rime.OutputRef | None = None
+        # Continuations of tool rounds, run apart from the event loop so their wait doesn't hold up events.
+        self._continuation_tasks: set[asyncio.Task] = set()
 
     def _connect_options(self) -> dict[str, Any]:
         """Keyword arguments for ``Rime.realtime.connect``."""
@@ -219,6 +223,8 @@ class RimeRealtimeAssistantServer(OpenAIRealtimeAssistantServer):
         except Exception as e:
             logger.error(f"{self._service_name} session error: {e}", exc_info=True)
         finally:
+            for task in list(self._continuation_tasks):
+                task.cancel()
             # Interruptions whose kept text never arrived are logged with the text received.
             for item_id in list(self._pending_truncations):
                 self._log_truncated(item_id, None)
@@ -238,6 +244,8 @@ class RimeRealtimeAssistantServer(OpenAIRealtimeAssistantServer):
         try:
             async for event in conn.session.events:
                 payload = event.payload
+                if isinstance(payload, (rime.ResponseStarted, rime.ResponseEnded)):
+                    await self._settle_barge_in(payload)
                 self._track_output(payload)
                 if isinstance(payload, rime.ItemTruncated):
                     self._log_truncated(payload.item_id, payload.kept_text)
@@ -286,34 +294,62 @@ class RimeRealtimeAssistantServer(OpenAIRealtimeAssistantServer):
             self._playing_output = payload.output
 
     async def _on_speech_started(self, event: Any) -> None:
-        """On a barge-in, log only what Prism kept of the interrupted message, not all of its text.
+        """On a barge-in, wait for the response to end before logging the reply as interrupted.
 
-        Prism writes a reply's text ahead of its audio. The parent would log all of that text; instead, report how
-        much audio was played and log the text Prism keeps for it when ``ItemTruncated`` arrives.
+        Prism doesn't stop for every sound (acknowledgments, too few words), so the reply is treated as interrupted
+        only once its response ends cancelled or a new response replaces it (see ``_settle_barge_in``).
         """
         state = self._assistant_state
         output = self._playing_output
         interrupts = (self.pipeline_config.s2s_params or {}).get("interrupt_on_speech", True)
         if interrupts and state.responding and state.transcript_parts and output and self._session:
-            earlier = " ".join(
-                text for item_id, text in self._output_texts.items() if item_id != output.item_id and text
-            )
-            audio_end_ms = int(self._output_audio_ms.get(output.item_id, 0))
+            self._barge_in_output = output
+            # Keep the parent from logging the reply as interrupted now.
+            self._assistant_state = _AssistantResponseState()
             try:
-                await self._session.report_playback(rime.PlaybackInterrupted(output=output, audio_end_ms=audio_end_ms))
-            except Exception as e:
-                logger.warning(f"Could not report the interrupted playback to {self._service_name}: {e}")
-            else:
-                self._interrupted_items.add(output.item_id)
-                self._pending_truncations[output.item_id] = (
-                    earlier,
-                    state.first_audio_wall_ms,
-                    "".join(state.transcript_parts).strip(),
-                )
-                # The interrupted message is logged once its kept text arrives, so the parent doesn't log it.
-                self._assistant_state = _AssistantResponseState()
-                self._playing_output = None
+                await super()._on_speech_started(event)
+            finally:
+                self._assistant_state = state
+            return
         await super()._on_speech_started(event)
+
+    async def _settle_barge_in(self, payload: Any) -> None:
+        """Once Prism stopped for a barge-in, report the played audio and wait for its kept text.
+
+        Prism writes a reply's text ahead of its audio, so the message is logged with the text Prism keeps for the
+        played audio when ``ItemTruncated`` arrives. A response that completed was not interrupted and is logged whole.
+        """
+        output = self._barge_in_output
+        if output is None:
+            return
+        if isinstance(payload, rime.ResponseEnded):
+            if payload.response.response_id != output.response.response_id:
+                return
+            if payload.status != "cancelled":
+                self._barge_in_output = None
+                return
+        elif payload.response.response_id == output.response.response_id:
+            return
+        self._barge_in_output = None
+        state = self._assistant_state
+        if not state.transcript_parts or self._session is None:
+            return
+        earlier = " ".join(text for item_id, text in self._output_texts.items() if item_id != output.item_id and text)
+        audio_end_ms = int(self._output_audio_ms.get(output.item_id, 0))
+        try:
+            await self._session.report_playback(rime.PlaybackInterrupted(output=output, audio_end_ms=audio_end_ms))
+        except Exception as e:
+            logger.warning(f"Could not report the interrupted playback to {self._service_name}: {e}")
+            return
+        self._interrupted_items.add(output.item_id)
+        self._pending_truncations[output.item_id] = (
+            earlier,
+            state.first_audio_wall_ms,
+            "".join(state.transcript_parts).strip(),
+        )
+        # The interrupted message is logged once its kept text arrives, so the parent doesn't log it.
+        self._assistant_state = _AssistantResponseState()
+        self._playing_output = None
 
     def _log_truncated(self, item_id: str, kept_text: str | None) -> None:
         """Log an interrupted message with the text Prism kept for the played audio (all received text if None)."""
@@ -342,39 +378,60 @@ class RimeRealtimeAssistantServer(OpenAIRealtimeAssistantServer):
     ) -> None:
         """Run a finished response's tools in order, submit each result, then continue that response.
 
-        When the caller is speaking, the results are still submitted and Prism's reply to the caller sees them.
+        The response is always continued, even while the caller speaks: Prism doesn't reply to every sound (an
+        acknowledgment), and if it does reply, that newer response supersedes the continuation.
         """
         session: rime.RealtimeSession = conn.session
         refs: list[rime.ToolCallRef] = []
+        refused = False
         for call in tool_calls:
             result = await self._execute_pending_tool(call)
             ref = self._tool_call_refs.pop(call.call_id, None)
             if ref is None:
                 logger.error(f"No Prism reference for tool call {call.call_id}; its result is not submitted")
+                refused = True
                 continue
             try:
                 await session.submit_tool_result(ref, json.dumps(result, ensure_ascii=False))
             except Exception as e:
-                # Keep going: the other results still reach Prism, and the reply is still requested.
+                # Keep going: the other results still reach Prism, and a reply is still requested.
                 logger.error(f"{self._service_name} refused the result of tool call {call.call_id}: {e}")
+                refused = True
                 continue
             refs.append(ref)
 
-        if not refs or not create_response:
-            logger.debug(f"Submitted {len(refs)} tool result(s) for response {response_id}; not continuing")
+        if not refs:
+            logger.debug(f"No tool results submitted for response {response_id}; not continuing")
             return
+        task = asyncio.create_task(self._continue_after_tools(session, response_id, refs, refused))
+        self._continuation_tasks.add(task)
+        task.add_done_callback(self._continuation_tasks.discard)
 
-        parent = self._response_refs.get(refs[-1].response_id)
-        if parent is None:
-            logger.error(f"No Prism reference for response {response_id}; not continuing it")
-            return
+    async def _continue_after_tools(
+        self, session: rime.RealtimeSession, response_id: str, refs: list[rime.ToolCallRef], refused: bool
+    ) -> None:
+        """Continue the tool round, or ask for a new reply that reports the results when it can't be continued."""
         try:
-            await session.continue_reply(parent)
-        except RimeInputError as e:
-            # A newer response (the caller spoke) superseded this tool round; that reply sees the results.
-            logger.info(f"Not continuing response {response_id}: {e}")
-        except rime.RimeRealtimeError as e:
-            if e.fault.code != TOOL_CONTINUATION_UNAVAILABLE:
-                raise
-            await session.request_reply(instruction=TOOL_REPORT_INSTRUCTION, tool_call=refs[-1])
-        logger.debug(f"Submitted {len(refs)} tool result(s) for response {response_id} and continued it")
+            parent = self._response_refs.get(refs[-1].response_id)
+            if refused or parent is None:
+                # A round missing a result never becomes ready to continue.
+                await session.request_reply(instruction=TOOL_REPORT_INSTRUCTION, tool_call=refs[-1])
+                logger.debug(f"Submitted {len(refs)} tool result(s) for response {response_id}; requested a reply")
+                return
+            try:
+                await session.continue_reply(parent)
+            except RimeInputError as e:
+                # A newer response (the caller spoke) superseded this tool round; that reply sees the results.
+                logger.info(f"Not continuing response {response_id}: {e}")
+                return
+            except (RimeTimeoutError, rime.RimeRealtimeError) as e:
+                if isinstance(e, rime.RimeRealtimeError) and e.fault.code != TOOL_CONTINUATION_UNAVAILABLE:
+                    raise
+                logger.info(f"Could not continue response {response_id} ({e}); requesting a reply")
+                await session.request_reply(instruction=TOOL_REPORT_INSTRUCTION, tool_call=refs[-1])
+                return
+            logger.debug(f"Submitted {len(refs)} tool result(s) for response {response_id} and continued it")
+        except asyncio.CancelledError:
+            raise
+        except Exception as e:
+            logger.error(f"{self._service_name} tool continuation for response {response_id} failed: {e}")

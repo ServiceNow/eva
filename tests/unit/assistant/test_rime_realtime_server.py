@@ -6,7 +6,7 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
-from rimelabs_sdk import RimeInputError
+from rimelabs_sdk import RimeInputError, RimeTimeoutError
 from rimelabs_sdk import realtime as rime
 
 from eva.assistant.agentic.audit_log import AuditLog
@@ -127,6 +127,10 @@ async def test_connection_sends_forwarded_audio_as_24k_chunks():
     assert (chunk.data, chunk.format.sample_rate) == (b"\x00\x01", 24000)
 
 
+async def _continuations(srv):
+    await asyncio.gather(*list(srv._continuation_tasks))
+
+
 @pytest.mark.asyncio
 async def test_tool_round_trip_runs_the_tool_submits_its_result_and_continues_the_response():
     """A Prism turn: caller speaks, Prism calls a tool, the response ends; EVA runs the tool and continues."""
@@ -141,6 +145,7 @@ async def test_tool_round_trip_runs_the_tool_submits_its_result_and_continues_th
     )
 
     await srv._process_rime_events(_RimeConnection(session), MagicMock(), asyncio.Queue())
+    await _continuations(srv)
 
     srv.execute_tool.assert_awaited_once_with("get_reservation", {"code": "ABC"})
     session.submit_tool_result.assert_awaited_once_with(CALL, '{"status": "success", "pnr": "ABC"}')
@@ -158,28 +163,38 @@ async def test_superseded_tool_round_is_not_continued():
     calls = [SimpleNamespace(call_id="c1", name="get_reservation", arguments={}, response_id="r1")]
 
     await srv._run_tool_batch("r1", calls, _RimeConnection(session))
+    await _continuations(srv)
 
     session.submit_tool_result.assert_awaited_once()
     session.request_reply.assert_not_awaited()
 
 
 @pytest.mark.asyncio
-async def test_unavailable_continuation_falls_back_to_a_reply_that_reports_the_result():
+@pytest.mark.parametrize(
+    "error",
+    [
+        rime.RimeRealtimeError(rime.RealtimeFault(code=TOOL_CONTINUATION_UNAVAILABLE, message="gone", scope="event")),
+        RimeTimeoutError("The tool round was not ready to continue"),
+    ],
+    ids=["unavailable", "timed_out"],
+)
+async def test_a_continuation_that_fails_falls_back_to_a_reply_that_reports_the_result(error):
     srv = _bare_server()
     srv._tool_call_refs = {"c1": CALL}
     srv._response_refs = {"r1": RESPONSE}
     session = _Session()
-    fault = rime.RealtimeFault(code=TOOL_CONTINUATION_UNAVAILABLE, message="gone", scope="event")
-    session.continue_reply.side_effect = rime.RimeRealtimeError(fault)
+    session.continue_reply.side_effect = error
     calls = [SimpleNamespace(call_id="c1", name="get_reservation", arguments={}, response_id="r1")]
 
     await srv._run_tool_batch("r1", calls, _RimeConnection(session))
+    await _continuations(srv)
 
     assert session.request_reply.await_args.kwargs["tool_call"] == CALL
 
 
 @pytest.mark.asyncio
-async def test_tool_results_are_submitted_but_not_continued_while_the_caller_speaks():
+async def test_tool_round_is_continued_even_while_the_caller_speaks():
+    """Prism doesn't reply to an acknowledgment, so skipping the continuation would leave the caller waiting."""
     srv = _bare_server()
     srv._tool_call_refs = {"c1": CALL}
     srv._response_refs = {"r1": RESPONSE}
@@ -187,9 +202,10 @@ async def test_tool_results_are_submitted_but_not_continued_while_the_caller_spe
     calls = [SimpleNamespace(call_id="c1", name="get_reservation", arguments={}, response_id="r1")]
 
     await srv._run_tool_batch("r1", calls, _RimeConnection(session), create_response=False)
+    await _continuations(srv)
 
     session.submit_tool_result.assert_awaited_once()
-    session.continue_reply.assert_not_awaited()
+    session.continue_reply.assert_awaited_once_with(RESPONSE)
 
 
 def _assistant_entries(srv):
@@ -233,9 +249,9 @@ async def test_an_interrupted_reply_logs_only_the_text_prism_kept_for_the_played
         rime.TextDelta(output=output, delta="Your flight leaves at nine and arrives at noon."),
         rime.AudioDelta(output=output, audio=_audio(500)),
         rime.SpeechStarted(item_id="u2", audio_start_ms=0),
-        rime.ItemTruncated(item_id="o1", content_index=0, audio_end_ms=500, kept_text="Your flight leaves"),
         rime.TextDone(output=output, text="Your flight leaves at nine and arrives at noon."),
         rime.ResponseEnded(response=RESPONSE, status="cancelled", reason=None),
+        rime.ItemTruncated(item_id="o1", content_index=0, audio_end_ms=500, kept_text="Your flight leaves"),
     )
 
     await srv._process_rime_events(_RimeConnection(session), MagicMock(), asyncio.Queue())
@@ -246,7 +262,29 @@ async def test_an_interrupted_reply_logs_only_the_text_prism_kept_for_the_played
 
 
 @pytest.mark.asyncio
-async def test_a_refused_tool_result_does_not_stop_the_others_or_the_continuation():
+async def test_speech_that_prism_does_not_stop_for_keeps_the_whole_reply():
+    """An acknowledgment over a reply that Prism finishes is not an interruption."""
+    srv = _bare_server()
+    output = _output("o1")
+    session = _Session(
+        rime.ResponseStarted(response=RESPONSE, cause="speech", parent=None),
+        rime.MessageStarted(output=output),
+        rime.TextDelta(output=output, delta="Your flight leaves at nine."),
+        rime.AudioDelta(output=output, audio=_audio(500)),
+        rime.SpeechStarted(item_id="u2", audio_start_ms=0),
+        rime.SpeechStopped(item_id="u2", audio_end_ms=300),
+        rime.TextDone(output=output, text="Your flight leaves at nine."),
+        rime.ResponseEnded(response=RESPONSE, status="completed", reason=None),
+    )
+
+    await srv._process_rime_events(_RimeConnection(session), MagicMock(), asyncio.Queue())
+
+    session.report_playback.assert_not_awaited()
+    assert _assistant_entries(srv) == ["Your flight leaves at nine."]
+
+
+@pytest.mark.asyncio
+async def test_a_refused_tool_result_does_not_stop_the_others_and_a_reply_is_requested():
     srv = _bare_server()
     second = rime.ToolCallRef(session_id="s", response_id="r1", call_id="c2")
     srv._tool_call_refs = {"c1": CALL, "c2": second}
@@ -259,6 +297,9 @@ async def test_a_refused_tool_result_does_not_stop_the_others_or_the_continuatio
     ]
 
     await srv._run_tool_batch("r1", calls, _RimeConnection(session))
+    await _continuations(srv)
 
     assert [c.args[0] for c in session.submit_tool_result.await_args_list] == [CALL, second]
-    session.continue_reply.assert_awaited_once_with(RESPONSE)
+    # A round missing a result never becomes ready to continue, so a new reply reports the results.
+    session.continue_reply.assert_not_awaited()
+    assert session.request_reply.await_args.kwargs["tool_call"] == second
