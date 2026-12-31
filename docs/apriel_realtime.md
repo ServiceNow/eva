@@ -79,6 +79,10 @@ Add supported options to `EVA_MODEL__S2S_PARAMS` before mapping credentials:
   `{"tts_input_streaming": "token"}`. Confirm supported values with the endpoint owner.
 - `transcription_model` defaults to `whisper-1`; set it to `null` to disable input
   transcription if that is required by the endpoint.
+- The run's language (`EVA_LANGUAGE`, base code such as `ja` for `ja-JP`) is sent as
+  `apriel.tts_language`, so speech is synthesized in that language, and as the input
+  transcription language. `language_code` overrides it; `"auto"` sends neither and leaves
+  detection to the endpoint. An explicit `apriel.tts_language` wins over both.
 
 `EVA_MODEL__PARALLEL_TOOL_CALLS`, when set, is also forwarded to the session.
 Live compatibility of these settings must be validated against the target endpoint.

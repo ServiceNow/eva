@@ -124,6 +124,16 @@ class TestGenerateText:
         call_kwargs = mock_router.acompletion.call_args[1]
         assert call_kwargs["response_format"] == fmt
 
+    @pytest.mark.asyncio
+    async def test_drops_unsupported_params(self):
+        """Params the model does not support are dropped by litellm instead of failing the call."""
+        client, mock_router = _make_client(model="gemini-3.8-flash")
+
+        mock_router.acompletion = AsyncMock(return_value=_mock_response("ok"))
+        await client.generate_text([{"role": "user", "content": "Hi"}])
+
+        assert mock_router.acompletion.call_args[1]["drop_params"] is True
+
 
 class TestRetryLogic:
     @pytest.mark.asyncio

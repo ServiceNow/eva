@@ -27,6 +27,7 @@ from pipecat.services.deepgram.flux.stt import DeepgramFluxSTTService, DeepgramF
 from pipecat.services.deepgram.flux.tts import DeepgramFluxTTSService
 from pipecat.services.deepgram.stt import DeepgramSTTService
 from pipecat.services.deepgram.tts import DeepgramTTSService
+from pipecat.services.elevenlabs.dialogue.tts import ElevenLabsDialogueTTSService
 from pipecat.services.elevenlabs.stt import CommitStrategy, ElevenLabsRealtimeSTTService
 from pipecat.services.elevenlabs.tts import ElevenLabsTTSService
 from pipecat.services.llm_service import LLMService
@@ -57,6 +58,8 @@ from websockets.asyncio.client import connect as websocket_connect
 from eva.assistant.pipeline.alm_base import BaseALMClient
 from eva.assistant.pipeline.alm_gemini import ALMGeminiClient
 from eva.assistant.pipeline.alm_vllm import ALMvLLMClient
+from eva.assistant.pipeline.krisp_stt import DEFAULT_MODEL as KRISP_DEFAULT_MODEL
+from eva.assistant.pipeline.krisp_stt import SUPPORTED_LANGUAGE_HINTS, KrispSTTService
 from eva.assistant.pipeline.nvidia_baseten import BasetenSTTService, BasetenTTSService
 from eva.assistant.pipeline.realtime_llm import InstrumentedRealtimeLLMService
 from eva.models.agents import AgentConfig
@@ -120,7 +123,7 @@ def create_stt_service(
     Based on create_stt_service() from chatbot.py.
 
     Args:
-        model: STT model identifier (deepgram, deepgram-flux, openai, assemblyai, cartesia, cartesia-multilingual, nvidia)
+        model: STT model identifier (deepgram, deepgram-flux, openai, assemblyai, cartesia, cartesia-multilingual, krisp, nvidia)
         params: Model-specific parameters (may include 'alias' key which is ignored here)
         language_code: Language code for transcription
 
@@ -241,6 +244,30 @@ def create_stt_service(
                 language=base_language(language_code),
                 **elevenlabs_settings_kwargs,
             ),
+        )
+
+    elif model_lower == "krisp":
+        # Krisp realtime STT (agents model). api_key is the master key; the service exchanges it
+        # for a short-lived session token. Turn ends are driven by Silero VAD via a "finalize" message.
+        if not api_key:
+            raise ValueError("api_key required in STT_PARAMS for Krisp STT")
+        base_lang = language_code.split("-")[0].lower()
+        language_hints = params.get("language_hints") or (
+            [base_lang] if base_lang in SUPPORTED_LANGUAGE_HINTS else None
+        )
+        krisp_model = params.get("model", KRISP_DEFAULT_MODEL)
+        logger.info(f"Using Krisp STT: {krisp_model}")
+        krisp_kwargs = {
+            k: params[k]
+            for k in ("url", "token_url", "usage_type", "token_ttl_minutes", "vocabulary", "turn")
+            if k in params
+        }
+        return KrispSTTService(
+            api_key=api_key,
+            model=krisp_model,
+            sample_rate=params.get("sample_rate", SAMPLE_RATE),  # input rate; the service resamples to 16 kHz
+            language_hints=language_hints,
+            **krisp_kwargs,
         )
 
     elif model_lower == "nvidia":
@@ -457,22 +484,42 @@ def create_tts_service(
         )
 
     elif model_lower == "elevenlabs":
-        logger.info(f"Using ElevenLabs TTS: {params['model']}")
-        if (
-            params["model"] not in ("eleven_multilingual_v2", "eleven_flash_v2_5", "eleven_turbo_v2_5")
-            and language_code != "en"
-        ):
-            raise ValueError(f"ElevenLabs model {params['model']} only supports English language")
-        elevenlabs_settings_kwargs = {
-            k: params[k] for f in dataclasses.fields(ElevenLabsTTSService.Settings) if (k := f.name) in params
+        elevenlabs_model = params["model"]
+        # Flash / Turbo / Multilingual v2 and v2.5 models use the standard TTS endpoint
+        # (ElevenLabsTTSService); Eleven v3 / v4 models use the Text-to-Dialogue endpoint.
+        if "_v2" in elevenlabs_model:
+            logger.info(f"Using ElevenLabs TTS: {elevenlabs_model}")
+            if (
+                elevenlabs_model not in ("eleven_multilingual_v2", "eleven_flash_v2_5", "eleven_turbo_v2_5")
+                and language_code != "en"
+            ):
+                raise ValueError(f"ElevenLabs model {elevenlabs_model} only supports English language")
+            elevenlabs_settings_kwargs = {
+                k: params[k] for f in dataclasses.fields(ElevenLabsTTSService.Settings) if (k := f.name) in params
+            }
+            return ElevenLabsTTSService(
+                api_key=api_key,
+                sample_rate=SAMPLE_RATE,
+                settings=ElevenLabsTTSService.Settings(
+                    voice=params.get("voice_id", "hpp4J3VqNfWAUOO0d1Us"),
+                    language=base_language(language_code),
+                    **elevenlabs_settings_kwargs,
+                ),
+            )
+
+        logger.info(f"Using ElevenLabs Dialogue TTS: {elevenlabs_model}")
+        dialogue_settings_kwargs = {
+            k: params[k]
+            for f in dataclasses.fields(ElevenLabsDialogueTTSService.Settings)
+            if (k := f.name) in params and k not in ("voice", "language")
         }
-        return ElevenLabsTTSService(
+        return ElevenLabsDialogueTTSService(
             api_key=api_key,
             sample_rate=SAMPLE_RATE,
-            settings=ElevenLabsTTSService.Settings(
+            settings=ElevenLabsDialogueTTSService.Settings(
                 voice=params.get("voice_id", "hpp4J3VqNfWAUOO0d1Us"),
                 language=base_language(language_code),
-                **elevenlabs_settings_kwargs,
+                **dialogue_settings_kwargs,
             ),
         )
 

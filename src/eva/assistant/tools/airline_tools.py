@@ -392,7 +392,8 @@ def search_rebooking_options(params: dict, db: dict, call_index: int) -> dict:
             "destination": flight.get("destination"),
             "num_stops": flight.get("num_stops", 0),
             "total_duration_minutes": flight.get("total_duration_minutes"),
-            "segments": segments,
+            # Copy, so later writes to the db (e.g. a rebooking taking a seat) don't change this logged response
+            "segments": copy.deepcopy(segments),
             "departure_time": segments[0]["scheduled_departure"] if segments else None,
             "arrival_time": segments[-1]["scheduled_arrival"] if segments else None,
             "available_seats": {fc: available_seats.get(fc, 0) for fc in all_fare_classes},
@@ -611,7 +612,11 @@ def rebook_flight(params: dict, db: dict, call_index: int) -> dict:
         "new_journey": {
             "journey_id": new_journey_id,
             "num_stops": new_flight.get("num_stops", 0),
-            "segments": copy.deepcopy(new_flight.get("segments", [])),
+            # Ancillaries are not carried over; show the reset values so the agent knows to re-add them.
+            "segments": [
+                {**copy.deepcopy(seg), "bags_checked": bk["bags_checked"], "meal_request": bk["meal_request"]}
+                for seg, bk in zip(new_flight.get("segments", []), new_booking_segments)
+            ],
             "departure": new_flight["segments"][0]["scheduled_departure"] if new_flight.get("segments") else None,
             "arrival": new_flight["segments"][-1]["scheduled_arrival"] if new_flight.get("segments") else None,
             "origin": new_flight.get("origin"),

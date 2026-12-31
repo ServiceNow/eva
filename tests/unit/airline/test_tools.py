@@ -1226,6 +1226,38 @@ def test_search_rebooking_options_cabin_any(sample_db):
     assert result["count"] == 1
 
 
+def test_search_rebooking_options_result_unchanged_by_later_rebook(sample_db):
+    """A search result keeps the seat counts it returned after a later rebooking takes a seat."""
+    db = copy.deepcopy(sample_db)
+    params = {
+        "origin": "LAX",
+        "destination": "JFK",
+        "date": "2026-03-20",
+        "passenger_count": 1,
+        "fare_class": "main_cabin",
+    }
+    option = search_rebooking_options(params, db, call_index=1)["options"][0]
+    seats_before = copy.deepcopy(option["segments"][0]["available_seats"])
+
+    rebook = rebook_flight(
+        {
+            "confirmation_number": "ABC123",
+            "journey_id": "FL_SW100_20260320",
+            "new_journey_id": option["journey_id"],
+            "rebooking_type": "voluntary",
+            "waive_change_fee": False,
+        },
+        db,
+        call_index=1,
+    )
+
+    assert rebook["status"] == "success"
+    db_seats = db["journeys"][option["journey_id"]]["segments"][0]["available_seats"]
+    assert db_seats["main_cabin"] == seats_before["main_cabin"] - 1
+    assert option["segments"][0]["available_seats"] == seats_before
+    assert option["available_seats"]["main_cabin"] == seats_before["main_cabin"]
+
+
 def test_rebook_flight_voluntary_success(sample_db):
     """Test voluntary rebooking with fee (rebooking cancelled segment to same flight)."""
     db = copy.deepcopy(sample_db)
@@ -1255,6 +1287,33 @@ def test_rebook_flight_voluntary_success(sample_db):
     assert len(new_booking["segments"]) == 1
     assert new_booking["segments"][0]["flight_number"] == "SW200"
     assert new_booking["segments"][0]["seat"] is None
+    # Ancillaries are not carried over; the response exposes the reset bag count
+    assert new_booking["segments"][0]["bags_checked"] == 0
+    assert result["new_journey"]["segments"][0]["bags_checked"] == 0
+
+
+def test_rebook_flight_response_shows_reset_ancillaries(sample_db):
+    """The new booking starts with no bags/meal/seat, and the response says so (they are not carried over)."""
+    db = copy.deepcopy(sample_db)
+    old_seg = db["reservations"]["ABC123"]["bookings"][0]["segments"][0]
+    old_seg["meal_request"] = "vegetarian"
+    old_seg["seat"] = "12A"
+    params = {
+        "confirmation_number": "ABC123",
+        "journey_id": "FL_SW100_20260320",
+        "new_journey_id": "FL_SW200_20260320",
+        "rebooking_type": "voluntary",
+        "waive_change_fee": False,
+    }
+    result = rebook_flight(params, db, call_index=1)
+
+    assert result["status"] == "success"
+    new_seg = db["reservations"]["ABC123"]["bookings"][3]["segments"][0]
+    assert new_seg["bags_checked"] == 0
+    assert new_seg["meal_request"] is None
+    assert new_seg["seat"] is None
+    assert result["new_journey"]["segments"][0]["bags_checked"] == 0
+    assert result["new_journey"]["segments"][0]["meal_request"] is None
 
 
 def test_rebook_flight_irrops_no_fees(sample_db):

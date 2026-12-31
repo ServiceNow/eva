@@ -16,7 +16,13 @@ from eva.orchestrator.validation_runner import ValidationResult
 from tests.unit.conftest import make_evaluation_record
 
 _MODEL_LIST = [{"model_name": "test", "litellm_params": {"model": "test"}}]
-_BASE_ENV = {"EVA_MODEL_LIST": json.dumps(_MODEL_LIST)}
+_BASE_ENV = {
+    "EVA_MODEL_LIST": json.dumps(_MODEL_LIST),
+    # The default (cascade) user simulator requires these keys.
+    "ELEVENLABS_API_KEY": "test_key",
+    "CARTESIA_API_KEY": "test_key",
+}
+_SIMULATOR_KEYS_ENV = {"ELEVENLABS_API_KEY": "test_key", "CARTESIA_API_KEY": "test_key"}
 
 
 def _make_record(record_id: str):
@@ -301,7 +307,7 @@ class TestFromExistingRun:
         but the saved run used S2S, the saved config should load without conflicts.
         """
         # Create a saved S2S config on disk (in a clean env to avoid conflicts)
-        with patch.dict(os.environ, {}, clear=True):
+        with patch.dict(os.environ, _SIMULATOR_KEYS_ENV, clear=True):
             s2s_config = RunConfig(
                 model={"s2s": "gpt-realtime-mini", "s2s_params": {"api_key": "k", "model": "rt"}},
                 model_list=_MODEL_LIST,
@@ -337,7 +343,7 @@ class TestFromExistingRun:
         the S2S secrets.
         """
         # Create a saved S2S config with a real secret
-        with patch.dict(os.environ, {}, clear=True):
+        with patch.dict(os.environ, _SIMULATOR_KEYS_ENV, clear=True):
             saved = RunConfig(
                 model={"s2s": "gpt-realtime-mini", "s2s_params": {"api_key": "real_secret", "model": "rt"}},
                 model_list=_MODEL_LIST,

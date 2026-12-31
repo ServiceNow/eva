@@ -78,6 +78,9 @@ class MetricsRunner:
     across attempts for each metric.
     """
 
+    # Set by _load_agent_config: the run used GPT-Live (openai_live), which has its own prompts.
+    _uses_live_prompts: bool = False
+
     def __init__(
         self,
         run_dir: Path,
@@ -184,10 +187,28 @@ class MetricsRunner:
         if "role" not in agent_config:
             raise ValueError(f"Agent config missing 'role' field: {agent_config_path}")
 
-        instructions = agent_config["instructions"]
-        addendum = get_language_addendum(self._run_language)
-        if addendum:
-            instructions = f"{instructions}\n\n{addendum}"
+        # GPT-Live does not use agent.instructions: it runs on its own frontend/backend prompts from
+        # configs/agents/gpt-live/, so judges are given those (with the same language addendum) instead.
+        self._uses_live_prompts = config_data.get("framework") == "openai_live"
+        if self._uses_live_prompts:
+            from eva.assistant.openai_live_server import build_live_instructions, format_live_instructions_for_judge
+
+            frontend, backend = build_live_instructions(
+                agent_config_path, self._run_language, model_data.get("backchanneling") or "auto"
+            )
+            instructions = format_live_instructions_for_judge(frontend, backend)
+        else:
+            instructions = agent_config["instructions"]
+            addendum = get_language_addendum(self._run_language)
+            if addendum:
+                instructions = f"{instructions}\n\n{addendum}"
+        # Muse Realtime Voice runs a voice model and a backend on the agent instructions (the backend's after a preamble);
+        # judges see the instructions once, with the preamble named.
+        self._uses_muse_prompts = config_data.get("framework") == "muse_realtime_voice"
+        if self._uses_muse_prompts:
+            from eva.assistant.muse_realtime_voice_server import format_muse_instructions_for_judge
+
+            instructions = format_muse_instructions_for_judge(instructions)
 
         return {
             "id": agent_config.get("id"),
@@ -556,8 +577,13 @@ class MetricsRunner:
         agent_tools = self._agent_config["tools"]
         agent_role = self._agent_config["role"]
 
-        if record.agent_override and record.agent_override.instructions:
+        # GPT-Live never sees agent.instructions, so an instructions override does not reach it either.
+        if record.agent_override and record.agent_override.instructions and not self._uses_live_prompts:
             agent_instructions = record.agent_override.instructions
+            if self._uses_muse_prompts:
+                from eva.assistant.muse_realtime_voice_server import format_muse_instructions_for_judge
+
+                agent_instructions = format_muse_instructions_for_judge(agent_instructions)
 
         language = self._run_language
         resolved_user_goal = resolve_user_goal(

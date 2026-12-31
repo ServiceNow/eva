@@ -2,7 +2,7 @@ import { useState, useEffect } from 'react';
 import { ScatterChart, Scatter, XAxis, YAxis, CartesianGrid, Tooltip, ResponsiveContainer, Cell, ErrorBar, useXAxisScale, useYAxisScale } from 'recharts';
 import { ChevronLeft, ChevronRight } from 'lucide-react';
 import type { SystemStats, DomainOrPooled } from '../../data/leaderboardData';
-import { getValue, groupedSystems } from '../../data/leaderboardData';
+import { getValue, groupedSystems, THIRD_PARTY_LABEL, THIRD_PARTY_NOTE } from '../../data/leaderboardData';
 import { useThemeColors } from '../../styles/theme';
 
 function useIsMobile(breakpoint = 640) {
@@ -29,6 +29,7 @@ export interface ScatterPoint {
   llm: string;
   tts: string;
   note?: string;
+  third_party?: boolean;
   plotX: number;
   plotY: number;
   xLower: number;
@@ -92,6 +93,11 @@ function CustomTooltip({ active, payload, xSub, ySub, baseline, baselineLabel }:
           {typeLabel}
         </span>
       </div>
+      {s.third_party && (
+        <div className="mt-1.5 text-[10px] text-amber">
+          <span className="font-medium uppercase">{THIRD_PARTY_LABEL}</span>: {THIRD_PARTY_NOTE}
+        </div>
+      )}
     </div>
   );
 }
@@ -280,6 +286,7 @@ export function ScatterPlot({ systems, domain, passK = 5 }: ScatterPlotProps) {
       stt: s.stt,
       llm: s.llm,
       tts: s.tts,
+      third_party: s.third_party,
       plotX: x.point,
       plotY: y.point,
       xLower: x.ci_lower,

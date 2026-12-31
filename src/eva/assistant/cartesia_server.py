@@ -76,6 +76,8 @@ class _SpeechSegment:
 
     def add_text(self, text: str) -> None:
         # Consecutive agent messages arrive unspaced.
+        # TODO: English-only marks; use per-language sentence ends (see openai_live_server._SENTENCE_END_BY_LANGUAGE)
+        # and don't insert a space for languages written without spaces (ja).
         if self.text[-1:] in (".", "!", "?") and text[:1].isalnum():
             self.end_piece()
             text = " " + text

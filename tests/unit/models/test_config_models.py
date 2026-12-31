@@ -54,7 +54,9 @@ MODEL_LIST = [
     },
 ]
 
-_EVA_MODEL_LIST_ENV = {"EVA_MODEL_LIST": json.dumps(MODEL_LIST)}
+# The default (cascade) user simulator requires these keys when a RunConfig is built.
+_SIMULATOR_KEYS_ENV = {"ELEVENLABS_API_KEY": "test_key", "CARTESIA_API_KEY": "test_key"}
+_EVA_MODEL_LIST_ENV = {"EVA_MODEL_LIST": json.dumps(MODEL_LIST)} | _SIMULATOR_KEYS_ENV
 _BASE_ENV = _EVA_MODEL_LIST_ENV | {
     "EVA_MODEL__LLM": "gpt-5.2",
     "EVA_MODEL__STT": "deepgram",
@@ -80,13 +82,13 @@ def _config(
         assert env_file is not None, "Please pass `env_file=tmp_path / '.env'` along with `env_file_vars`."
         env_file.write_text("".join(f"{key}='{value}'\n" for key, value in env_file_vars.items()))
 
-    with patch.dict(os.environ, {"PATH": os.environ["PATH"]} | (env_vars or {}), clear=True):
+    with patch.dict(os.environ, {"PATH": os.environ["PATH"]} | _SIMULATOR_KEYS_ENV | (env_vars or {}), clear=True):
         return RunConfig(_env_file=env_file, _cli_parse_args=cli_args, **kwargs)
 
 
 def _load_json_into_runconfig(json_str: str) -> RunConfig:
     """Load RunConfig from JSON with isolated environment (no real env vars)."""
-    with patch.dict(os.environ, {"PATH": os.environ["PATH"]}, clear=True):
+    with patch.dict(os.environ, {"PATH": os.environ["PATH"]} | _SIMULATOR_KEYS_ENV, clear=True):
         return RunConfig.model_validate_json(json_str)
 
 
@@ -883,6 +885,15 @@ class TestLatencyOptimizationFlags:
         c = _config(env_vars=_BASE_ENV | {"EVA_MODEL__PRE_TOOL_SPEECH": "off", "EVA_MODEL__LLM_STREAMING": "false"})
         assert c.model.pre_tool_speech == "off"
         assert c.model.llm_streaming is False
+
+    def test_backchanneling_defaults_to_auto_and_is_set_via_env(self):
+        assert _config(env_vars=_BASE_ENV).model.backchanneling == "auto"
+        c = _config(env_vars=_BASE_ENV | {"EVA_MODEL__BACKCHANNELING": "OFF"})
+        assert c.model.backchanneling == "off"
+
+    def test_invalid_backchanneling_rejected(self):
+        with pytest.raises(ValueError):
+            _config(env_vars=_BASE_ENV | {"EVA_MODEL__BACKCHANNELING": "lots"})
 
     @pytest.mark.parametrize("value", ["bogus", "force"])
     def test_invalid_pre_tool_speech_rejected(self, value):

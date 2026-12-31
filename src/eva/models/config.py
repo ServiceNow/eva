@@ -152,7 +152,9 @@ class ModelConfig(BaseModel):
         description=(
             "Audio-LLM parameters (JSON): base_url (required), api_key, model, temperature, "
             "max_tokens, full_audio_context (send every user turn as audio instead of only the "
-            "current turn; removes reliance on transcriptions but grows context quickly)"
+            "current turn; removes reliance on transcriptions but grows context quickly), "
+            "pre_speech_buffer_secs (seconds of audio kept from before the VAD fires and prepended "
+            "to each user turn; default 1.5)"
         ),
     )
 
@@ -218,6 +220,20 @@ class ModelConfig(BaseModel):
         None,
         description="Forward parallel_tool_calls when tools are present; None leaves provider defaults.",
     )
+    backchanneling: Literal["off", "auto"] = Field(
+        "auto",
+        description=(
+            "Backchannel policy in the GPT-Live (openai_live) frontend prompt: 'off' tells the model not "
+            "to backchannel, 'auto' allows moderate backchannels. Note that backchannel control cannot be guaranteed. "
+            "Ignored by other pipelines."
+        ),
+    )
+
+    @field_validator("backchanneling", mode="before")
+    @classmethod
+    def _normalize_backchanneling(cls, value: str) -> str:
+        return value.strip().lower() if isinstance(value, str) else value
+
     assistant_gender: Literal["M", "F"] | None = Field(
         None,
         description=(
@@ -259,9 +275,9 @@ class ModelConfig(BaseModel):
                         "s2s": get_model_alias_from_params(self.s2s_params) or self.s2s,
                         **_fetch_elevenlabs_agent_models(self.s2s_params),
                     }
-                if self.s2s == "cartesia":
+                if self.s2s in ("cartesia", "krisp"):
                     # The model is the agent's LLM; name the framework too
-                    return {"s2s": f"cartesia-{get_model_alias_from_params(self.s2s_params)}"}
+                    return {"s2s": f"{self.s2s}-{get_model_alias_from_params(self.s2s_params)}"}
                 return {"s2s": get_model_alias_from_params(self.s2s_params)}
             case PipelineType.CASCADE:
                 return {
@@ -371,7 +387,7 @@ def get_pipeline_type(model_data: dict) -> PipelineType:
     """
     if s2s_value := model_data.get("s2s"):
         # These frameworks use s2s_params but report the text they speak, as cascade pipelines do
-        if s2s_value in ("elevenlabs", "cartesia"):
+        if s2s_value in ("elevenlabs", "cartesia", "krisp"):
             return PipelineType.CASCADE
         # Ultravox uses s2s_params for plumbing but is an audio-LLM (audio in, text out, separate TTS)
         if s2s_value == "ultravox":
@@ -449,7 +465,8 @@ class PerturbationConfig(BaseModel):
     - connection_degradation: stacks codec artifacts, packet loss, and volume fluctuation on top
 
     Agent ID env vars follow the pattern EVA_{TYPE}_USER_F / EVA_{TYPE}_USER_M.
-    Default (no accent/behavior): EVA_EN_USER_F and EVA_EN_USER_M (language defaults to English).
+    Accent variants and non-English languages are only supported by the ElevenLabs user simulator, which
+    selects agent IDs; its default (no accent/behavior) uses EVA_EN_USER_F and EVA_EN_USER_M.
     """
 
     model_config = ConfigDict(extra="forbid")
@@ -597,7 +614,17 @@ class RunConfig(BaseSettings):
 
     # Framework selection
     framework: Literal[
-        "pipecat", "openai_realtime", "gemini_live", "elevenlabs", "grok_voice", "smallest_hydra", "cartesia", "phonic"
+        "pipecat",
+        "openai_realtime",
+        "gemini_live",
+        "elevenlabs",
+        "grok_voice",
+        "smallest_hydra",
+        "cartesia",
+        "phonic",
+        "krisp",
+        "openai_live",
+        "muse_realtime_voice",
     ] = Field(
         "pipecat",
         description=(
@@ -610,6 +637,9 @@ class RunConfig(BaseSettings):
             "'smallest_hydra': Smallest Hydra speech-to-speech API."
             "'cartesia': Cartesia Managed Agents over a WebSocket connection."
             "'phonic': Phonic speech-to-speech API via the phonic SDK."
+            "'krisp': Krisp Managed Voice Agent over its media stream."
+            "'openai_live': OpenAI GPT-Live API (gpt-live-1) with Responses delegation."
+            "'muse_realtime_voice': Muse Realtime Voice (Meta voice API) with a server-side Responses backend."
         ),
     )
 
@@ -713,7 +743,7 @@ class RunConfig(BaseSettings):
     )
 
     user_simulator: UserSimulatorConfig = Field(
-        default_factory=ElevenLabsSimulatorConfig,
+        default_factory=CascadeSimulatorConfig,
         description="Configuration for the provider that simulates the caller.",
     )
     # User simulator language — picks per-language ElevenLabs agent IDs
@@ -878,7 +908,8 @@ class RunConfig(BaseSettings):
         # ── Set default run_id ──
         # self.model.pipeline_parts is only available if self.model is valid, which the above asserts.
         if "run_id" not in self.model_fields_set:
-            suffix = "_".join(v for v in self.model.pipeline_parts.values() if v)
+            # Model names can contain "/" (e.g. "org/model"), which would create a nested directory.
+            suffix = "_".join(v for v in self.model.pipeline_parts.values() if v).replace("/", "_")
             lang = self.language.value
             domain = self.domain.replace("_", "-")
             self.run_id = f"{datetime.now(UTC):%Y-%m-%d_%H-%M-%S.%f}_{domain}_{lang}_{suffix}"
