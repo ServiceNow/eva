@@ -40,6 +40,7 @@ from eva.assistant.openai_realtime_server import (
     OpenAIRealtimeAssistantServer,
     _AssistantResponseState,
     _PendingToolCall,
+    _wall_ms,
 )
 from eva.utils.logging import get_logger
 
@@ -129,6 +130,21 @@ class RimeRealtimeAssistantServer(OpenAIRealtimeAssistantServer):
         # Tool calls by call id, and the responses that made them, for submitting results and continuing.
         self._tool_call_refs: dict[str, rime.ToolCallRef] = {}
         self._response_refs: dict[str, rime.ResponseRef] = {}
+        self._reset_output_state()
+
+    def _reset_output_state(self) -> None:
+        """Clear the per-session state that tracks Prism's spoken outputs."""
+        self._session: rime.RealtimeSession | None = None
+        # Final text of each message in the current response, by output item, in order.
+        self._output_texts: dict[str, str] = {}
+        # Milliseconds of audio received for each message of the current response. The pacer plays all of it,
+        # so this is what the caller hears.
+        self._output_audio_ms: dict[str, float] = {}
+        self._playing_output: rime.OutputRef | None = None
+        # Interrupted messages waiting for Prism's kept text: earlier messages' text, timestamp, text so far.
+        self._pending_truncations: dict[str, tuple[str, str | None, str]] = {}
+        # Messages already logged (or waiting) as interrupted; their late text must not be logged again.
+        self._interrupted_items: set[str] = set()
 
     def _connect_options(self) -> dict[str, Any]:
         """Keyword arguments for ``Rime.realtime.connect``."""
@@ -168,6 +184,7 @@ class RimeRealtimeAssistantServer(OpenAIRealtimeAssistantServer):
         self._bot_speaking = False
         self._tool_call_refs = {}
         self._response_refs = {}
+        self._reset_output_state()
 
         params = self.pipeline_config.s2s_params or {}
         client = Rime(api_key=params["api_key"])
@@ -179,6 +196,7 @@ class RimeRealtimeAssistantServer(OpenAIRealtimeAssistantServer):
                         "rime_session",
                         {"session_id": session.info.session_id, "request_id": session.info.request_id},
                     )
+                self._session = session
                 conn = _RimeConnection(session)
                 await session.request_reply(instruction=f"Say: '{self.initial_message}'")
 
@@ -201,6 +219,10 @@ class RimeRealtimeAssistantServer(OpenAIRealtimeAssistantServer):
         except Exception as e:
             logger.error(f"{self._service_name} session error: {e}", exc_info=True)
         finally:
+            # Interruptions whose kept text never arrived are logged with the text received.
+            for item_id in list(self._pending_truncations):
+                self._log_truncated(item_id, None)
+            self._session = None
             self._flush_user_turn_without_transcript()
             try:
                 await client.close()
@@ -212,14 +234,22 @@ class RimeRealtimeAssistantServer(OpenAIRealtimeAssistantServer):
         self, conn: _RimeConnection, websocket: WebSocket, audio_output_queue: asyncio.Queue[bytes]
     ) -> None:
         """Dispatch session events until the session ends."""
+        self._session = conn.session
         try:
             async for event in conn.session.events:
                 payload = event.payload
-                if isinstance(payload, rime.ResponseStarted):
-                    self._response_refs[payload.response.response_id] = payload.response
-                elif isinstance(payload, rime.ToolCall):
-                    self._tool_call_refs[payload.call.call_id] = payload.call
+                self._track_output(payload)
+                if isinstance(payload, rime.ItemTruncated):
+                    self._log_truncated(payload.item_id, payload.kept_text)
+                    continue
+                if isinstance(payload, (rime.TextDelta, rime.TextDone)) and (
+                    payload.output.item_id in self._interrupted_items
+                ):
+                    continue
                 openai_event = to_openai_event(payload)
+                if isinstance(payload, rime.TextDone):
+                    # The parent keeps one final transcript per response; give it every message's text.
+                    openai_event.transcript = " ".join(text for text in self._output_texts.values() if text)
                 if openai_event is None:
                     logger.debug(f"Unhandled {self._service_name} event: {type(payload).__name__}")
                     continue
@@ -232,6 +262,75 @@ class RimeRealtimeAssistantServer(OpenAIRealtimeAssistantServer):
             pass
         except Exception as e:
             logger.error(f"{self._service_name} event loop error: {e}", exc_info=True)
+
+    def _track_output(self, payload: Any) -> None:
+        """Record the references, messages and audio of Prism's responses."""
+        if isinstance(payload, rime.ResponseStarted):
+            self._response_refs[payload.response.response_id] = payload.response
+            self._output_texts = {}
+            self._output_audio_ms = {}
+            self._playing_output = None
+        elif isinstance(payload, rime.ToolCall):
+            self._tool_call_refs[payload.call.call_id] = payload.call
+        elif isinstance(payload, rime.MessageStarted):
+            if self._assistant_state.transcript_parts:
+                # Keep a later message's streamed text apart from the previous message's.
+                self._assistant_state.transcript_parts.append(" ")
+            self._output_texts.setdefault(payload.output.item_id, "")
+        elif isinstance(payload, rime.TextDone):
+            self._output_texts[payload.output.item_id] = payload.text.strip()
+        elif isinstance(payload, rime.AudioDelta):
+            audio = payload.audio
+            ms = len(audio.data) * 1000 / (audio.format.sample_rate * audio.format.channels * 2)
+            self._output_audio_ms[payload.output.item_id] = self._output_audio_ms.get(payload.output.item_id, 0) + ms
+            self._playing_output = payload.output
+
+    async def _on_speech_started(self, event: Any) -> None:
+        """On a barge-in, log only what Prism kept of the interrupted message, not all of its text.
+
+        Prism writes a reply's text ahead of its audio. The parent would log all of that text; instead, report how
+        much audio was played and log the text Prism keeps for it when ``ItemTruncated`` arrives.
+        """
+        state = self._assistant_state
+        output = self._playing_output
+        interrupts = (self.pipeline_config.s2s_params or {}).get("interrupt_on_speech", True)
+        if interrupts and state.responding and state.transcript_parts and output and self._session:
+            earlier = " ".join(
+                text for item_id, text in self._output_texts.items() if item_id != output.item_id and text
+            )
+            audio_end_ms = int(self._output_audio_ms.get(output.item_id, 0))
+            try:
+                await self._session.report_playback(rime.PlaybackInterrupted(output=output, audio_end_ms=audio_end_ms))
+            except Exception as e:
+                logger.warning(f"Could not report the interrupted playback to {self._service_name}: {e}")
+            else:
+                self._interrupted_items.add(output.item_id)
+                self._pending_truncations[output.item_id] = (
+                    earlier,
+                    state.first_audio_wall_ms,
+                    "".join(state.transcript_parts).strip(),
+                )
+                # The interrupted message is logged once its kept text arrives, so the parent doesn't log it.
+                self._assistant_state = _AssistantResponseState()
+                self._playing_output = None
+        await super()._on_speech_started(event)
+
+    def _log_truncated(self, item_id: str, kept_text: str | None) -> None:
+        """Log an interrupted message with the text Prism kept for the played audio (all received text if None)."""
+        pending = self._pending_truncations.pop(item_id, None)
+        if pending is None:
+            return
+        earlier, timestamp_ms, received = pending
+        spoken = received if kept_text is None else kept_text.strip()
+        text = " ".join(part for part in (earlier, spoken) if part)
+        if not text:
+            return
+        content = f"{text} [interrupted]"
+        self.audit_log.append_assistant_output(content, timestamp_ms=timestamp_ms or _wall_ms())
+        if self._fw_log:
+            self._fw_log.s2s_transcript(content)
+            self._fw_log.turn_end(was_interrupted=True)
+        logger.debug(f"Logged interrupted assistant message: {content[:60]}...")
 
     async def _run_tool_batch(
         self,
@@ -253,7 +352,12 @@ class RimeRealtimeAssistantServer(OpenAIRealtimeAssistantServer):
             if ref is None:
                 logger.error(f"No Prism reference for tool call {call.call_id}; its result is not submitted")
                 continue
-            await session.submit_tool_result(ref, json.dumps(result, ensure_ascii=False))
+            try:
+                await session.submit_tool_result(ref, json.dumps(result, ensure_ascii=False))
+            except Exception as e:
+                # Keep going: the other results still reach Prism, and the reply is still requested.
+                logger.error(f"{self._service_name} refused the result of tool call {call.call_id}: {e}")
+                continue
             refs.append(ref)
 
         if not refs or not create_response:

@@ -57,6 +57,7 @@ def _bare_server(**s2s_params) -> RimeRealtimeAssistantServer:
     srv._tool_call_refs = {}
     srv._response_refs = {}
     srv.execute_tool = AsyncMock(return_value={"status": "success", "pnr": "ABC"})
+    srv._reset_output_state()
     return srv
 
 
@@ -69,6 +70,7 @@ class _Session:
         self.continue_reply = AsyncMock()
         self.request_reply = AsyncMock()
         self.send_audio = AsyncMock()
+        self.report_playback = AsyncMock()
 
     @property
     async def events(self):
@@ -188,3 +190,75 @@ async def test_tool_results_are_submitted_but_not_continued_while_the_caller_spe
 
     session.submit_tool_result.assert_awaited_once()
     session.continue_reply.assert_not_awaited()
+
+
+def _assistant_entries(srv):
+    return [e["value"] for e in srv.audit_log.transcript if e["message_type"] == "assistant"]
+
+
+def _audio(ms):
+    return rime.AudioChunk(data=b"\x00\x00" * (24 * ms), format=rime.PCMFormat(sample_rate=24000))
+
+
+@pytest.mark.asyncio
+async def test_a_reply_with_two_messages_logs_both():
+    srv = _bare_server()
+    first, second = _output("o1"), rime.OutputRef(response=RESPONSE, item_id="o2", output_index=1, content_index=0)
+    session = _Session(
+        rime.ResponseStarted(response=RESPONSE, cause="speech", parent=None),
+        rime.MessageStarted(output=first),
+        rime.TextDelta(output=first, delta="One moment."),
+        rime.AudioDelta(output=first, audio=_audio(100)),
+        rime.TextDone(output=first, text="One moment."),
+        rime.MessageStarted(output=second),
+        rime.TextDelta(output=second, delta="You are booked."),
+        rime.AudioDelta(output=second, audio=_audio(100)),
+        rime.TextDone(output=second, text="You are booked."),
+        rime.ResponseEnded(response=RESPONSE, status="completed", reason=None),
+    )
+
+    await srv._process_rime_events(_RimeConnection(session), MagicMock(), asyncio.Queue())
+
+    assert _assistant_entries(srv) == ["One moment. You are booked."]
+
+
+@pytest.mark.asyncio
+async def test_an_interrupted_reply_logs_only_the_text_prism_kept_for_the_played_audio():
+    """Prism's text runs ahead of its audio; on a barge-in only the words of the played audio are logged."""
+    srv = _bare_server()
+    output = _output("o1")
+    session = _Session(
+        rime.ResponseStarted(response=RESPONSE, cause="speech", parent=None),
+        rime.MessageStarted(output=output),
+        rime.TextDelta(output=output, delta="Your flight leaves at nine and arrives at noon."),
+        rime.AudioDelta(output=output, audio=_audio(500)),
+        rime.SpeechStarted(item_id="u2", audio_start_ms=0),
+        rime.ItemTruncated(item_id="o1", content_index=0, audio_end_ms=500, kept_text="Your flight leaves"),
+        rime.TextDone(output=output, text="Your flight leaves at nine and arrives at noon."),
+        rime.ResponseEnded(response=RESPONSE, status="cancelled", reason=None),
+    )
+
+    await srv._process_rime_events(_RimeConnection(session), MagicMock(), asyncio.Queue())
+
+    report = session.report_playback.await_args.args[0]
+    assert (report.output, report.audio_end_ms) == (output, 500)
+    assert _assistant_entries(srv) == ["Your flight leaves [interrupted]"]
+
+
+@pytest.mark.asyncio
+async def test_a_refused_tool_result_does_not_stop_the_others_or_the_continuation():
+    srv = _bare_server()
+    second = rime.ToolCallRef(session_id="s", response_id="r1", call_id="c2")
+    srv._tool_call_refs = {"c1": CALL, "c2": second}
+    srv._response_refs = {"r1": RESPONSE}
+    session = _Session()
+    session.submit_tool_result.side_effect = [RimeInputError("Unknown or expired response reference"), None]
+    calls = [
+        SimpleNamespace(call_id=call_id, name="get_reservation", arguments={}, response_id="r1")
+        for call_id in ("c1", "c2")
+    ]
+
+    await srv._run_tool_batch("r1", calls, _RimeConnection(session))
+
+    assert [c.args[0] for c in session.submit_tool_result.await_args_list] == [CALL, second]
+    session.continue_reply.assert_awaited_once_with(RESPONSE)
