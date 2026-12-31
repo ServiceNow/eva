@@ -1,10 +1,10 @@
-# Conversation Finished
+# Conversation Valid End
 
 > **Validation Metric**: Incomplete conversations produce unreliable metric results — this must pass before other metrics can be trusted.
 
 ## Overview
 
-Deterministic validation metric that verifies the conversation properly ended with the `end_call` tool. This is a quality control metric. It ensures simulation quality by checking that the user simulator called `end_call` to terminate the conversation, validating that conversations completed rather than timing out or erroring, and identifying incomplete or abandoned conversations.
+Deterministic validation metric that verifies the conversation reached a definitive end. This is a quality control metric: it separates conversations that finished from ones that timed out, errored or dropped, so the other metrics are only trusted on finished calls.
 
 ## How It Works
 
@@ -15,22 +15,22 @@ Deterministic validation metric that verifies the conversation properly ended wi
 
 ### Input Data
 
-Uses `output_dir` from MetricContext to read `user_simulator_events.jsonl`.
+Uses `output_dir` from MetricContext to read `user_simulator_events.jsonl`, plus the turn timestamps used to detect an agent timeout on the user's turn.
 
 ### Evaluation Methodology
 
-1. Read `user_simulator_events.jsonl` from output directory
-2. Parse last line as JSON
-3. Check if `type == "tool_response"` and `data.agent_tool_response.tool_name == "end_call"`
-4. Return 1.0 if both conditions met, else 0.0
+1. If the agent timed out on the user's final turn, return 1.0 (a definitive terminal state).
+2. Otherwise read the last line of `user_simulator_events.jsonl`.
+3. Return 1.0 if it is a `connection_state` event whose `details.reason` is one of:
+   - `goodbye`: the user simulator said goodbye and called `end_call`
+   - `assistant_hangup`: the assistant server ended the call on purpose and said so with `signal_assistant_hangup()` (see the [assistant server contract](../assistant_server_contract.md#ending-the-call-from-the-assistant))
+4. Return 0.0 for any other reason, including `assistant_disconnect` (`elevenlabs_disconnect` with the ElevenLabs user simulator): the assistant's WebSocket closed without that signal, which looks the same as a crash.
 
 ### Scoring
 
 - **Scale**: Binary (0.0 or 1.0)
-  - 1.0: Last event is `tool_response` with `tool_name="end_call"`
-  - 0.0: Missing `end_call` or file issues
 - **Normalization**: Already 0-1 scale
-- Conversations scoring 0 may have timed out, encountered errors, or had the user simulator fail to call `end_call`
+- Conversations scoring 0 may have timed out, errored, dropped, or had the user simulator fail to call `end_call`
 
 ## Example Output
 
@@ -41,8 +41,10 @@ Uses `output_dir` from MetricContext to read `user_simulator_events.jsonl`.
   "normalized_score": 1.0,
   "details": {
     "ended_properly": true,
-    "last_event_type": "tool_response",
-    "tool_name": "end_call"
+    "last_event_type": "connection_state",
+    "reason": "goodbye",
+    "details": "end_call was called successfully",
+    "file_path": "<record_dir>/user_simulator_events.jsonl"
   }
 }
 ```
@@ -53,7 +55,7 @@ Uses `output_dir` from MetricContext to read `user_simulator_events.jsonl`.
 
 ## Implementation Details
 
-- **File**: `src/eva/metrics/validation_metrics/conversation_valid_end.py`
-- **Class**: `ConversationFinishedMetric`
+- **File**: `src/eva/metrics/validation/conversation_valid_end.py`
+- **Class**: `ConversationValidEndMetric`
 - **Base Class**: `CodeMetric`
 - **Configuration**: None (deterministic validation)

@@ -9,6 +9,7 @@ from eva.metrics.registry import register_metric
 from eva.metrics.utils import build_binary_flag_sub_metrics
 from eva.models.config import gender_word
 from eva.models.results import MetricScore
+from eva.utils.conversation_checks import ASSISTANT_HANGUP_REASON
 from eva.utils.culture import add_user_language_directive
 from eva.utils.prompt_manager import get_prompt_manager
 
@@ -68,7 +69,7 @@ class UserBehavioralFidelityMetric(ConversationTextJudgeMetric):
     """
 
     name = "user_behavioral_fidelity"
-    version = "v0.2"
+    version = "v0.3"
     description = "Validation metric for simulated user corruption detection"
     category = "validation"
     rating_scale = (0, 1)
@@ -102,6 +103,11 @@ class UserBehavioralFidelityMetric(ConversationTextJudgeMetric):
             conversation_end = (
                 "an inactivity timeout - neither the user nor the agent spoke for an extended period. "
                 "The user did NOT end the call; the system terminated the conversation due to silence."
+            )
+        elif context.conversation_ended_reason == ASSISTANT_HANGUP_REASON:
+            conversation_end = (
+                "the agent hanging up the call itself. "
+                "The user did NOT call end_call; the agent ended the conversation."
             )
         else:
             conversation_end = "the user calling the end_call tool."

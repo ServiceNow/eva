@@ -263,7 +263,7 @@ export const metrics: MetricDefinition[] = [
     displayName: 'Conversation Valid End',
     category: 'validation',
     type: 'deterministic',
-    description: 'Validation gate that decides whether a conversation enters scoring. Before any LLM judges are invoked, EVA-Bench runs a deterministic check on the conversation logs to verify that the simulation terminated correctly: a valid end state is one in which either the agent failed to respond to the user, or the user invoked the end-call tool. Conversations meeting this criterion proceed to the User Speech and Behavioral Fidelity judges; all others are rerun. This gate primarily catches infrastructure-level failures (WebSocket disconnects, simulator timeouts, conversations that failed to start) so judge calls are not spent on malformed simulations.',
+    description: 'Validation gate that decides whether a conversation enters scoring. Before any LLM judges are invoked, EVA-Bench runs a deterministic check on the conversation logs to verify that the simulation terminated correctly: a valid end state is one in which the agent failed to respond to the user, the user invoked the end-call tool, or the assistant server reported that it hung up on purpose. Conversations meeting this criterion proceed to the User Speech and Behavioral Fidelity judges; all others are rerun. This gate primarily catches infrastructure-level failures (WebSocket disconnects, simulator timeouts, conversations that failed to start) so judge calls are not spent on malformed simulations.',
     inputs: 'Transcript, audit log, end-call tool invocations',
     outputRange: 'Binary: 0 (invalid end / rerun) or 1 (valid end / proceed to scoring)',
   },

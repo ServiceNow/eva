@@ -186,3 +186,12 @@ def test_find_records_with_llm_generic_error_missing_logs(temp_dir):
     """Test that records without pipecat_logs.jsonl are skipped."""
     result = find_records_with_llm_generic_error(temp_dir, ["nonexistent"])
     assert result == []
+
+
+@pytest.mark.parametrize(("reason", "expected"), [("assistant_hangup", True), ("assistant_disconnect", False)])
+def test_check_conversation_finished_assistant_end(record_dir, reason, expected):
+    """A deliberate assistant hang-up counts as finished; an unexplained disconnect does not."""
+    event = {"type": "connection_state", "data": {"details": {"reason": reason}}}
+    (record_dir / "user_simulator_events.jsonl").write_text(json.dumps(event) + "\n")
+
+    assert check_conversation_finished(record_dir) is expected
