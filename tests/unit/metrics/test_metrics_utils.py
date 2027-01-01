@@ -8,6 +8,7 @@ import pytest
 from eva.metrics.utils import (
     aggregate_per_turn_scores,
     aggregate_wer_errors,
+    build_binary_flag_sub_metrics,
     compute_aggregation,
     extract_wer_errors,
     format_transcript,
@@ -279,3 +280,44 @@ class TestMeanAgentPerfStat:
         )
         result = mean_agent_perf_stat(output_dir, "output_tokens")
         assert result == pytest.approx(42.0)
+
+
+class TestBuildBinaryFlagSubMetrics:
+    def test_valid_boolean_flags_produce_expected_scores_and_details(self):
+        entries = {
+            "hallucination": {"flagged": True, "evidence": "invented fee"},
+            "wrong_language": {"flagged": False, "evidence": "matched"},
+        }
+        result = build_binary_flag_sub_metrics(
+            parent_name="faithfulness",
+            entries=entries,
+            entry_keys=("hallucination", "wrong_language"),
+            flag_field="flagged",
+            detail_fields=("evidence",),
+        )
+        assert set(result) == {"hallucination_rate", "wrong_language_rate"}
+        assert result["hallucination_rate"].score == 1.0
+        assert result["hallucination_rate"].details == {"flagged": True, "evidence": "invented fee"}
+        assert result["wrong_language_rate"].score == 0.0
+        assert result["wrong_language_rate"].details == {"flagged": False, "evidence": "matched"}
+
+    def test_non_boolean_and_missing_flags_are_skipped(self):
+        entries = {
+            "string_false": {"flagged": "false", "evidence": "none"},
+            "string_true": {"flagged": "true", "evidence": "yes"},
+            "none_flag": {"flagged": None, "evidence": "n/a"},
+            "int_flag": {"flagged": 1, "evidence": "numeric"},
+            "zero_flag": {"flagged": 0, "evidence": "numeric"},
+            "missing_flag": {"evidence": "omitted"},
+            "non_dict": "invalid",
+            "valid_false": {"flagged": False, "evidence": "ok"},
+        }
+        result = build_binary_flag_sub_metrics(
+            parent_name="faithfulness",
+            entries=entries,
+            entry_keys=tuple(entries.keys()),
+            flag_field="flagged",
+            detail_fields=("evidence",),
+        )
+        assert list(result.keys()) == ["valid_false_rate"]
+        assert result["valid_false_rate"].score == 0.0
