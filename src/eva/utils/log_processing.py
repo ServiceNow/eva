@@ -2,6 +2,7 @@
 
 import copy
 import json
+import re
 from enum import StrEnum
 from pathlib import Path
 from typing import Any
@@ -43,6 +44,10 @@ _TRUNCATION_SUFFIX = "...[truncated]"
 _MAX_DATA_URI_LEN = 256
 
 MIN_PREFIX_MATCH_CHARS = 20
+
+_ANNOTATION_LABEL_PATTERN = re.compile(
+    "|".join(re.escape(label.value) for label in sorted(AnnotationLabel, key=len, reverse=True))
+)
 
 
 def strip_labels(text: str) -> str:
@@ -105,7 +110,24 @@ def truncate_to_spoken(audit_text: str, pipecat_segments: list[str]) -> str | No
     Returns the (possibly truncated) audit text, or ``None`` if no
     meaningful overlap is found (the entry should be filtered).
     """
-    norm_audit = normalize_for_comparison(strip_labels(" ".join(audit_text.split())))
+    collapsed = " ".join(audit_text.split())
+    stripped_chars: list[str] = []
+    orig_indices: list[int] = []
+    cursor = 0
+    for match in _ANNOTATION_LABEL_PATTERN.finditer(collapsed):
+        for idx in range(cursor, match.start()):
+            stripped_chars.append(collapsed[idx])
+            orig_indices.append(idx)
+        # Keep a space sentinel so adjacent words separated only by a label do not merge.
+        stripped_chars.append(" ")
+        orig_indices.append(-1)
+        cursor = match.end()
+    for idx in range(cursor, len(collapsed)):
+        stripped_chars.append(collapsed[idx])
+        orig_indices.append(idx)
+    stripped_text = "".join(stripped_chars)
+
+    norm_audit = normalize_for_comparison(stripped_text)
     # Normalize each segment start for prefix matching
     norm_segments = [normalize_for_comparison(strip_labels(" ".join(seg.split()))) for seg in pipecat_segments]
     norm_segments = [s for s in norm_segments if s]
@@ -132,7 +154,8 @@ def truncate_to_spoken(audit_text: str, pipecat_segments: list[str]) -> str | No
     def is_prefix_of_any_segment(norm_candidate: str) -> bool:
         return any(seg.startswith(norm_candidate) for seg in norm_segments)
 
-    orig_words = strip_labels(" ".join(audit_text.split())).split()
+    word_matches = list(re.finditer(r"\S+", stripped_text))
+    orig_words = [match.group(0) for match in word_matches]
     lo, hi = 0, len(orig_words)
     while lo < hi:
         mid = (lo + hi + 1) // 2
@@ -152,10 +175,11 @@ def truncate_to_spoken(audit_text: str, pipecat_segments: list[str]) -> str | No
     if len(matched_normalized) < MIN_PREFIX_MATCH_CHARS:
         return None
 
-    # Map back to original text: take the first `lo` whitespace-separated
-    # tokens from the original audit_text (preserves labels and formatting).
-    raw_words = audit_text.split()
-    return " ".join(raw_words[:lo])
+    # Map the `lo` spoken words back onto the label-bearing text so leading and
+    # interior annotation labels are preserved without consuming spoken word slots
+    # or being sliced mid-tag.
+    cut = orig_indices[word_matches[lo - 1].end() - 1] + 1
+    return collapsed[:cut].strip()
 
 
 def append_turn_text(

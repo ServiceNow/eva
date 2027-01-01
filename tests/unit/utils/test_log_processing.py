@@ -1,6 +1,6 @@
 """Tests for text normalization functions in voice_agents module."""
 
-from eva.utils.log_processing import normalize_for_comparison, truncate_to_spoken
+from eva.utils.log_processing import AnnotationLabel, normalize_for_comparison, truncate_to_spoken
 
 
 class TestNormalizeForComparison:
@@ -131,3 +131,36 @@ class TestTruncateToSpoken:
         assert result is not None and result != audit_text
         assert "pull up your reservation" in result
         assert "Shall I proceed" not in result
+
+    def test_leading_annotation_label_preserves_spoken_words(self):
+        """Leading annotation labels must not consume spoken word slots."""
+        audit_text = (
+            f"{AnnotationLabel.ASSISTANT_INTERRUPTS} "
+            "Your confirmation number is ABC123456. Shall I also check your bags?"
+        )
+        result = truncate_to_spoken(audit_text, ["Your confirmation number is ABC123456."])
+        assert result == f"{AnnotationLabel.ASSISTANT_INTERRUPTS} Your confirmation number is ABC123456."
+
+    def test_inline_annotation_label_inside_spoken_prefix_is_preserved(self):
+        """Interior annotation labels within the spoken prefix stay intact without mid-tag slicing."""
+        audit_text = (
+            f"Let me check {AnnotationLabel.PAUSE_TOOL_CALL} your flight confirmation ABC123. "
+            "Would you like to change seats?"
+        )
+        result = truncate_to_spoken(audit_text, ["Let me check your flight confirmation ABC123."])
+        assert result == f"Let me check {AnnotationLabel.PAUSE_TOOL_CALL} your flight confirmation ABC123."
+
+    def test_inline_annotation_label_after_spoken_prefix_is_excluded(self):
+        """Labels immediately following the spoken prefix are not partially included."""
+        audit_text = (
+            "Let me pull up your reservation details now "
+            f"{AnnotationLabel.CUT_OFF_BY_USER} and confirm your seat assignment."
+        )
+        result = truncate_to_spoken(audit_text, ["Let me pull up your reservation details now"])
+        assert result == "Let me pull up your reservation details now"
+
+    def test_adjacent_label_without_spaces_does_not_merge_words(self):
+        """A label without surrounding spaces does not glue adjacent spoken words together."""
+        audit_text = f"Your confirmation number is ABC123456.{AnnotationLabel.PAUSE_TOOL_CALL}Shall I check?"
+        result = truncate_to_spoken(audit_text, ["Your confirmation number is ABC123456."])
+        assert result == "Your confirmation number is ABC123456."
