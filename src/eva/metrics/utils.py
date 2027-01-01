@@ -516,9 +516,11 @@ def build_binary_flag_sub_metrics(
     sub_metrics: dict[str, MetricScore] = {}
     for key in entry_keys:
         entry = entries.get(key)
-        if not isinstance(entry, dict) or flag_field not in entry:
+        if not isinstance(entry, dict):
             continue
-        flagged = bool(entry.get(flag_field))
+        flagged = entry.get(flag_field)
+        if not isinstance(flagged, bool):
+            continue
         score = 1.0 if flagged else 0.0
         details: dict[str, Any] = {flag_field: flagged}
         for field in detail_fields:
