@@ -144,7 +144,7 @@
       8,
       "th"
     ],
-    "nineth": [
+    "ninth": [
       9,
       "th"
     ],
@@ -421,6 +421,9 @@
   "cents_connector": "and",
   "ignore_patterns": "\\b(hmm|mm|mhm|mmm|uh|um)\\b",
   "replacers": {
+    "(?<![\\d:])(\\d{1,2}):00(?![\\d:])": "\\1",
+    "(?<![\\d:])(\\d{1,2}):([0-5]\\d)(?![\\d:])": "\\1\\2",
+    "(?<![a-z])([ap])[.\\s]{1,2}m\\b": "\\1m",
     "\\bwon't\\b": "will not",
     "\\bcan't\\b": "can not",
     "\\blet's\\b": "let us",

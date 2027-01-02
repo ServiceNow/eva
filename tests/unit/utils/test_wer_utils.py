@@ -160,6 +160,8 @@ class TestOrdinalNotConvertedToSaint:
             ("21st", "twenty first"),
             ("22nd", "twenty-second"),
             ("3rd", "third"),
+            ("9th", "ninth"),
+            ("March 29th", "March twenty-ninth"),
         ],
     )
     def test_ordinal_digits_match_spelled_out(self, digits: str, words: str):
@@ -179,6 +181,28 @@ class TestTimeNotMerged:
 
     def test_10_00_am_not_merged_to_100_am(self):
         assert normalize_text("10:00 AM") != "100 am"
+
+    @pytest.mark.parametrize(
+        "digits,words",
+        [
+            ("3:45 PM", "three forty five PM"),
+            ("3:45p.m.", "three forty five PM"),
+            ("3:45 p.m.", "three forty-five p m"),
+            ("3:05 PM", "three oh five PM"),
+            ("10:10 AM", "ten ten AM"),
+            ("12:30 PM", "twelve thirty P M"),
+            ("08:15 a.m.", "eight fifteen AM"),
+            ("10:00 AM", "ten AM"),
+            ("1:00 p.m.", "one P M"),
+            ("from 9:30 to 11:00", "from nine thirty to eleven"),
+        ],
+    )
+    def test_clock_times_match_spelled_out(self, digits: str, words: str):
+        assert normalize_text(digits) == normalize_text(words)
+
+    def test_different_clock_times_stay_different(self):
+        assert normalize_text("3:45 PM") != normalize_text("three fifty PM")
+        assert normalize_text("3:45 PM") != normalize_text("three forty five AM")
 
 
 class TestFrenchTextNormalization:
